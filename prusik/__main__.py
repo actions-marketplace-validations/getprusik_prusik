@@ -27,19 +27,85 @@ def _slug(value: str) -> str:
 # both the fast dispatch below and the `gate` subparser registration, so they can't drift.
 HOOK_COMMANDS = ("pre-tool", "post-tool", "stop", "session-start")
 _HOOK_HELP = {"pre-tool": "PreToolUse hook",
-              "post-tool": "PostToolUse hook — convergence-stall detector",
+              "post-tool": "PostToolUse(Failure) hook — observed writes, convergence",
               "stop": "Stop hook",
               "session-start": "SessionStart hook"}
 
+# The pin check (fb-f381d16021db) runs before every command except these: the flags that
+# only describe the binary, and the commands that move or diagnose the pin. Without them a
+# mismatched project could not repair itself.
+PIN_EXEMPT = ("--version", "-h", "--help", "init", "refresh", "doctor", "uninstall",
+              "feedback")
+# Commands that move the pin themselves before acting, so the entrypoint lets them through
+# when the engine is AHEAD of the pin (never BEHIND); each re-checks after its own sync
+# (`refresh.sync_pin`) and refuses if the pin still mismatches. Matched as argv prefixes.
+PIN_SYNCS_WHEN_AHEAD = (("gate", "sprint-start"), ("update",))
+# Reports that write nothing: a newer engine reading an older project's ledger acts on
+# nothing, so they run when the engine is AHEAD (never BEHIND, where an older engine would
+# read data a newer one wrote). fb-1d621fced521.
+PIN_READS_WHEN_AHEAD = ("metrics", "catches")
+
+
+def _pin_exempt(argv: list[str]) -> bool:
+    if argv and argv[0] in PIN_EXEMPT:
+        return True
+    head = argv[:argv.index("--")] if "--" in argv else argv
+    return "-h" in head or "--help" in head
+
+
+def _allowed_when_ahead(argv: list[str]) -> bool:
+    if argv and argv[0] in PIN_READS_WHEN_AHEAD:
+        return True
+    return any(tuple(argv[:len(c)]) == c for c in PIN_SYNCS_WHEN_AHEAD)
+
+
+def _pin_refusal(argv: list[str], hook: str | None) -> int | None:
+    """None when this process may act in the project, else the exit code to end with (the
+    refusal already printed). A launched child's origin is checked for every command; the pin for all but the
+    exempt ones. Stop under `stop_hook_active` never refuses, so it cannot loop."""
+    from prusik import ledger, pin
+    verdict = pin.check(ledger.project_root())
+    pin.consume_launch_env()
+    if verdict.runs:
+        return None
+    if verdict.status != pin.FOREIGN:
+        if _pin_exempt(argv):
+            return None
+        if verdict.status == pin.AHEAD and _allowed_when_ahead(argv):
+            return None
+    if hook == "pre-tool" and verdict.status == pin.BEHIND and verdict.kind == "source":
+        import json
+        try:
+            payload = json.loads(sys.stdin.read() or "{}")
+        except ValueError:
+            payload = None
+        if pin.release_resume(verdict, payload):
+            return 0                 # the release resumes itself; no gate runs on this engine
+    if hook == "stop":
+        import json
+        try:
+            payload = json.loads(sys.stdin.read() or "{}")
+        except ValueError:
+            payload = {}
+        if isinstance(payload, dict) and payload.get("stop_hook_active"):
+            return 0                 # ends the turn without acting on a mismatched engine
+    print(pin.refusal(verdict), file=sys.stderr)
+    return 2
+
 
 def main():
+    argv = sys.argv[1:]
+    hook = (argv[1] if len(argv) == 2 and argv[0] == "gate" and argv[1] in HOOK_COMMANDS
+            else None)
+    refused = _pin_refusal(argv, hook)
+    if refused is not None:
+        return refused
     # Hot path (platform plan P0): an exact `gate <hook>` argv dispatches before the
     # ~108-subparser tree is built (~22ms per tool call). Hooks take no arguments; any
     # other argv (`--help`, extras) falls through to the full parser unchanged.
-    argv = sys.argv[1:]
-    if len(argv) == 2 and argv[0] == "gate" and argv[1] in HOOK_COMMANDS:
+    if hook:
         from prusik import gate
-        return getattr(gate, argv[1].replace("-", "_"))()
+        return getattr(gate, hook.replace("-", "_"))()
 
     parser = argparse.ArgumentParser(prog="prusik", description="Prusik")
     parser.add_argument("--version", action="version",
@@ -95,6 +161,13 @@ def main():
     p_brief = gsub.add_parser("brief", help="Validate a brief file")
     p_brief.add_argument("path", metavar="slug-or-path",
                          help="feature slug (briefs/<slug>.md) or a path")
+    p_abandon = gsub.add_parser(
+        "sprint-abandon",
+        help="End the active sprint without completing it: clears its phase state, keeps "
+             "its sprint/<feature>-* branches and worktrees, records why in the ledger")
+    p_abandon.add_argument("--feature", required=True, type=_slug)
+    p_abandon.add_argument("--reason", required=True,
+                           help="why the sprint is abandoned (recorded in the ledger)")
     gsub.add_parser("release-writer",
                     help="Release the shared-tree single-writer lease "
                          "(fb-0b9d0a6d1ce6) — audited hand-off when the "
@@ -152,6 +225,14 @@ def main():
                              "CLEAR the evidence — never fake a clear with a no-op "
                              "like `-- echo reset` (it appends a tests=0 entry that "
                              "trips the false-clean guard at every advance).")
+    p_cap.add_argument("--same-as", default=None, metavar="PHASE",
+                        help="take the command from the one green capture of this "
+                             "--kind that PHASE recorded in this directory (no command "
+                             "after --); capture then reuses or runs it as usual")
+    p_cap.add_argument("--junit", default=None, metavar="GLOB",
+                        help="kind=tests: take executed/failed/skipped from the "
+                             "JUnit XML reports this run wrote (glob resolved "
+                             "against the run directory)")
     p_cap.add_argument("command", nargs=argparse.REMAINDER,
                         help="-- <verbatim command to run>")
     p_scope = gsub.add_parser("scope", help="Validate a scope file")
@@ -285,11 +366,28 @@ def main():
                               "ratify it — this arms the imperative fit gate.")
     p_pfit.add_argument("--json", action="store_true",
                          help="Emit machine-readable JSON instead of text")
+    p_chg = gsub.add_parser("changed-files",
+                            help="Print the builder change set every check judges, one "
+                                 "worktrees/<role>/<path> per line: committed, staged, "
+                                 "unstaged and untracked work since each worktree's fork "
+                                 "point, never gitignored caches. Exit 2 when unmeasured.")
+    p_chg.add_argument("--feature", required=True, type=_slug)
+    p_wta = gsub.add_parser("worktree-add",
+                            help="Create worktrees/<role> on sprint/<feature>-<role> and "
+                                 "record its fork point (the base its change set is "
+                                 "measured from); on an existing worktree, record a "
+                                 "missing fork point.")
+    p_wta.add_argument("--feature", required=True, type=_slug)
+    p_wta.add_argument("--role", required=True,
+                       help="worktree role, e.g. solo or backend-builder")
     p_pred = gsub.add_parser("prove-red",
                              help="Acceptance-TDD: capture the RED baseline for "
                                   "prove_red criteria — prove each verify FAILS "
                                   "WITHOUT the change (it's load-bearing, not "
-                                  "vacuous-green). Run BEFORE implementing; "
+                                  "vacuous-green). With feature worktrees it runs on "
+                                  "their fork point plus the sprint's changed test "
+                                  "files, so run it AFTER writing the tests (the "
+                                  "implementation may already be there); "
                                   "sprint-complete then requires red-baseline + green.")
     p_pred.add_argument("--feature", required=True, type=_slug)
     p_pred.add_argument("--id", default=None,
@@ -498,6 +596,22 @@ def main():
                                    "rewind-churn, friction. --json for all.")
     p_effort.add_argument("--json", action="store_true",
                           help="Emit machine-readable JSON instead of text")
+    p_cost = sub.add_parser("cost",
+                            help="Measured spend of a sprint's current attempt, a phase or a session: raw "
+                                 "tokens, cost by category/role/phase/model, the multiplier. "
+                                 "Exit 2 when unmeasured.")
+    p_cost.add_argument("feature", help="Sprint feature name")
+    p_cost.add_argument("--phase", default=None, help="Only this phase (every visit)")
+    p_cost.add_argument("--session", default=None, help="Only this session's rows")
+    p_cost.add_argument("--json", action="store_true", help="Machine-readable JSON")
+    p_cost.add_argument("--all-attempts", action="store_true",
+                        help="Every attempt of the feature, not only the current one")
+
+    p_drive = sub.add_parser("drive", help="Run an active sprint from its plan to "
+                                           "sprint-complete: spawns each role headless, runs "
+                                           "the gates and fix rounds; rc 0 complete, 2 not "
+                                           "drivable, 3 escalated")
+    p_drive.add_argument("feature", type=_slug)
 
     # tier — model-tier routing policy (prusik/model_tier.py, imported only when dispatched).
     p_tier = sub.add_parser("tier", help="Model-tier routing: resolve a role's model; "
@@ -933,6 +1047,10 @@ def main():
     p_prove.add_argument("--sarif", action="store_true",
                           help="Emit SARIF 2.1.0 verdict (GitHub code-scanning / "
                                "CI); a NOT-PROVEN run is one error result")
+    p_prove.add_argument("--junit", default=None, metavar="GLOB",
+                          help="kind=tests: read executed/failed/skipped from the "
+                               "JUnit XML reports this run wrote (e.g. "
+                               "'build/test-results/**/*.xml')")
     p_prove.add_argument("command", nargs=argparse.REMAINDER,
                           help="-- <verbatim test/lint/type command>")
 
@@ -1105,9 +1223,16 @@ def main():
         return critic_recall.record_miss(
             args.defect_class, args.owner, feature=args.feature,
             source=args.source, reason=args.reason)
+    if args.cmd == "cost":
+        from prusik import usage
+        return usage.run_cost(args.feature, phase=args.phase, session=args.session,
+                              json_output=args.json, all_attempts=args.all_attempts)
     if args.cmd == "effort":
         from prusik import effort
         return effort.run(json_output=args.json)
+    if args.cmd == "drive":
+        from prusik import drive
+        return drive.run(args.feature)
     if args.cmd == "tier":
         from prusik import model_tier
         if args.tier_cmd == "resolve":
@@ -1178,7 +1303,7 @@ def main():
         from prusik import prove
         return prove.run(args.command, kind=args.kind,
                          min_executed=args.min_executed, json_output=args.json,
-                         sarif_output=args.sarif)
+                         sarif_output=args.sarif, junit=args.junit)
     if args.cmd == "plan-reach":
         from prusik import blast_plan
         return blast_plan.run(args.feature, json_output=args.json)

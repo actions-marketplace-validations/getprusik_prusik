@@ -24,6 +24,18 @@
         ]
       }
     ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "prusik gate post-tool",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "hooks": [
@@ -76,7 +88,6 @@
       "Bash(git add *)",
       "Bash(git commit *)",
       "Bash(git merge *)",
-      "Bash(git push *)",
       "Bash(git fetch *)",
       "Bash(git pull *)",
       "Bash(git stash *)",
@@ -101,12 +112,8 @@
       "Bash(cargo *)",
       "Bash(rustc *)",
       "Bash(make *)",
-      "Bash(docker *)",
-      "Bash(docker-compose *)",
       "Bash(alembic *)",
       "Bash(psql *)",
-      "Bash(curl *)",
-      "Bash(wget *)",
       "Bash(jq *)",
       "Bash(playwright *)",
       "Bash(touch *)",

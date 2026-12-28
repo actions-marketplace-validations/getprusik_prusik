@@ -1,0 +1,31 @@
+{
+  "id": "fb-9dac611d867c",
+  "created_at": "2026-11-14T21:48:42.071086+00:00",
+  "kind": "friction",
+  "severity": null,
+  "title": "an orchestrator's design reads ride every later turn; nothing drops them at the plan boundary",
+  "detail": "session-size-warning: main-thread context grew 53K to 180K, mostly from design reads; after the plan was approved ~40 more turns re-read it (~3-4M). Once plan.md is approved it holds everything the rest of the sprint needs. Candidate: advance into building prints a compact/fresh-session advisory naming plan.md as the resume point (builds on session-size-warning's session_context).",
+  "feature": null,
+  "content_hash": "9dac611d867c",
+  "repro": "",
+  "duplicate_of": null,
+  "thread": [],
+  "resolution": {
+    "type": "fix",
+    "verify": "uv run python -m pytest tests/test_sprint_cost.py -q -p no:cacheprovider",
+    "fixed_in": "0.241.0",
+    "reason": "",
+    "verify_kind": "tests"
+  },
+  "verify_history": [
+    {
+      "at": "2026-11-15T00:10:50.851051+00:00",
+      "exit": 0,
+      "executed_count": 25,
+      "verdict": true,
+      "why": "25 test(s) executed, exit 0",
+      "worktree_hash": "3b09a0c-dirty"
+    }
+  ],
+  "status": "verified-closed"
+}

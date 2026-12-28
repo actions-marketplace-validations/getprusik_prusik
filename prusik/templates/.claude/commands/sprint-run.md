@@ -132,7 +132,27 @@ Loop until sprint-init exits 0 and the phase advances to `scoping`.
 
 ---
 
-## Step 3 — scoping
+## Step 3 — hand off to the driver
+
+Once sprint-init passes (phase `scoping`), the rest of the sprint runs in code, from a plain terminal, not from this session. Tell the user to run this in a terminal and end your turn; do not run it yourself, in the background or otherwise (a session hosting drive pays to re-read its own context on every turn, and that cost more than the builders):
+
+    prusik drive $ARGUMENTS
+
+`prusik drive` runs scoping, triage and planning (each author and critic round in a fresh headless session, capped by `drive.design_rounds`), then, when triage chooses solo, `solo_execute` (a tier-resolved `solo-builder` builds in `worktrees/solo/`; solo fix rounds run the same way), or building when it chooses team, then reviewing and integrating, each role spawned headless with its tier model. It closes the sprint with `gate sprint-complete`, prints one line per phase and keeps gate output in `reports/$ARGUMENTS/drive.log`. Do not spawn those roles with `Agent(...)` yourself.
+
+When it exits, the user (or a fresh session) picks up from what it left:
+
+- **rc 0** — the sprint is complete and `gate sprint-complete` has run. Continue at Step 8, skipping its `sprint-complete` command.
+- **rc 3** — drive stopped at a judgement point and released its writer lease. Read `reports/$ARGUMENTS/drive-escalation.json` and act on that file only: report its `kind`, `reason` and `evidence` to the user, then do what its `next` says. When `resume` is a command, the user runs it from a plain terminal once `next` is done; when it is null, stop: only the user decides. A fresh session is told about a pending stop by the SessionStart banner.
+- **rc 2** — the sprint is not drivable yet (including the trivial lane: write `design/$ARGUMENTS/trivial.md`, create the solo worktree with `prusik gate worktree-add --feature $ARGUMENTS --role solo`, implement in `worktrees/solo/` with its tests, run `prusik gate prove-red --feature $ARGUMENTS`, re-run from reviewing). Show the message.
+
+---
+
+## Manual / not driven
+
+The steps below are the by-hand path for a sprint that is not driven. `prusik drive` does all of them itself; do not run them after the hand-off.
+
+### Manual step 3 — scoping
 
 Invoke `scoping`:
 
@@ -160,7 +180,7 @@ Advance:
 
 ---
 
-## Step 4 — triage (pure code, zero tokens)
+### Manual step 4 — triage (pure code, zero tokens)
 
     prusik triage --feature $ARGUMENTS
 
@@ -171,9 +191,15 @@ Read `decisions/$ARGUMENTS.json`'s `mode`:
 
 ---
 
-## Step 5a — solo build (if mode=solo)
+### Manual step 5a — solo build (if mode=solo)
 
-Read `design/$ARGUMENTS/scope.md`'s Modules touched. Implement the feature in `worktrees/solo/` — mirror the repo structure under worktrees/solo/ for files you touch. Respect the writable gate (nothing outside worktrees/solo/**).
+Read `design/$ARGUMENTS/scope.md`'s Modules touched. Create the solo worktree unless drive's `solo_execute` step already did (`worktrees/solo/` exists). It records the fork point the reviewing checks measure the change set from, and the one `prove-red` runs on; a worktree made any other way is refused at the boundary check:
+
+    prusik gate worktree-add --feature $ARGUMENTS --role solo
+
+Implement the feature in `worktrees/solo/` with its tests and commit there (in a project without git it is a plain directory: mirror the repo structure for files you touch). Respect the writable gate (nothing outside worktrees/solo/**). Once the tests are written, capture the RED baselines (skip if drive's `solo_execute` step already did; leaving `solo_execute` is refused without them). prove-red runs the sprint's changed test files on the fork point, so the implementation already being in the worktree does not matter:
+
+    prusik gate prove-red --feature $ARGUMENTS
 
 Run the project's smoke/unit tests. If passing, advance:
 
@@ -181,7 +207,7 @@ Run the project's smoke/unit tests. If passing, advance:
 
 ---
 
-## Step 5b — team build (if mode=team)
+### Manual step 5b — team build (if mode=team)
 
 Invoke `feature-planner`:
 
@@ -189,86 +215,21 @@ Invoke `feature-planner`:
 
 Then run `prusik gate plan $ARGUMENTS` via Bash, because the role has no shell. On a non-zero exit, send the errors back to `feature-planner` and re-run the gate before going on.
 
-Invoke `plan-critic`:
+Review the plan:
 
     Agent(subagent_type='plan-critic', prompt='review design/$ARGUMENTS/plan.md per your role spec; write reports/$ARGUMENTS/plan-approval.txt')
-
-Gate on APPROVED same as scope-critic. Advance:
-
-    prusik gate advance building --feature $ARGUMENTS
-
-**Worktree setup (v0.74.0 — JS/TS stacks only).** A fresh worktree on a JS/TS monorepo can't typecheck or test until its deps are installed AND the workspace packages are built (`dist/`, which cross-package imports resolve to; bare `tsc` doesn't build deps, turbo's `^build` does). Before builders run their checks, prep the worktree:
-
-    prusik worktree-setup --dir worktrees/<role> --run   # pnpm install --prefer-offline (+ turbo run build for a monorepo)
-
-This is a no-op for non-JS stacks (a Python partial-mirror sprint runs tools from the project root, so no setup). It fails closed — a non-zero from install/build stops the sequence so a half-set-up worktree isn't mistaken for ready.
-
-Invoke each builder per plan.md's `## Proposed roles`. For each, pass the plan path and the specific modules owned:
-
-    Agent(subagent_type='backend-builder', prompt='implement the api/* portion of design/$ARGUMENTS/plan.md in worktrees/backend-builder/')
-    # etc.
-
-Invoke `test-writer` in parallel.
-
-When all builders produce `reports/$ARGUMENTS/build-*.txt`, advance:
-
-    prusik gate advance reviewing --feature $ARGUMENTS
-
----
-
-## Step 6 — reviewing
-
-Invoke reviewers in parallel:
-
-    Agent(subagent_type='regression-sentinel', prompt='review changes for $ARGUMENTS per your role spec; write reports/$ARGUMENTS/regression.txt')
-    Agent(subagent_type='conventions-enforcer', prompt='review changes for $ARGUMENTS per your role spec; write reports/$ARGUMENTS/conventions.txt')
-
-**Apply the reviewer artifact fallback to each.** For regression-sentinel: if `reports/$ARGUMENTS/regression.txt` missing but text response starts with literal `PASS` or `FAIL`, write the file from the response then `prusik gate mark-fallback --role regression-sentinel --feature $ARGUMENTS`. Same for conventions-enforcer (`conventions.txt`). Hedged verdicts → STOP and ask the user.
-
-Both files must have `PASS` on line 1. On `FAIL`:
-- Read the failure report. Classify each finding: **real defect a builder can patch** vs **false positive** (e.g., worktree-vs-integrated path layout differences that resolve at integration).
-- If there are real defects and fixes are small/localized to `worktrees/*/**`, run a **fix round**:
-
-      prusik gate fix-round start --feature $ARGUMENTS
-
-  This expands `reviewing` writable to include `worktrees/*/**` for the duration of the round (scoped tight: still blocks `design/`, `src/`, etc.). Then dispatch the appropriate builder subagent(s) to patch their worktrees. When all patches land:
-
-      prusik gate fix-round end --feature $ARGUMENTS
-
-  Then re-run the reviewer(s). Max 2 fix rounds per sprint — the prusik gate enforces this cap; a third `start` call returns exit 2 and logs `fix_round_cap_hit`.
-- If a fix needs writes outside `worktrees/*/**` (e.g., scope or plan changes) OR the defect count exceeds what a fix round can absorb OR you hit the 2-round cap: STOP and report the verbatim reviewer output to the user (file `prusik feedback "<one-line>" --kind bug --detail "<reviewer output + what you tried>"` first — always-on capture — plus a bridge BUG if it's ON).
-
-When both PASS:
-
-    prusik gate advance integrating --feature $ARGUMENTS
-
----
-
-## Step 7 — integrating
-
-Detect VCS mode:
-
-    test -d .git && echo git || echo non-git
-
-Invoke `integrator` with the appropriate mode pointer:
-
-    Agent(subagent_type='integrator', prompt='integrate feature $ARGUMENTS per your role spec; the project is in <git|non-git> mode')
-
-Then write retro via the integrator or inline:
-
-    design/$ARGUMENTS/retro.md  (must contain ## What happened, ## What surprised, ## Updates to CLAUDE.md)
-
-Invoke `pr-composer`:
-
-    Agent(subagent_type='pr-composer', prompt='draft reports/$ARGUMENTS/pr.md per your role spec')
 
 ---
 
 ## Step 8 — close out
 
-Capture the wall-clock duration for the sprint (from the ledger / your awareness). Token usage is measured by prusik from the session transcripts, so don't estimate it. Then:
+If the sprint was driven, `prusik drive` has already run `gate sprint-complete`; skip to the digest. A sprint that was not driven needs the wall-clock duration from the ledger (token usage is measured by prusik from the session transcripts, so don't estimate it):
 
     prusik gate sprint-complete --feature $ARGUMENTS --duration-min <N>
+
+Invoke `pr-composer` (with the tier rule above):
+
+    Agent(subagent_type='pr-composer', prompt='draft reports/$ARGUMENTS/pr.md per your role spec')
 
 Finally:
 

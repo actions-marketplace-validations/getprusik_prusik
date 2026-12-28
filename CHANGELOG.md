@@ -3,6 +3,590 @@
 All notable changes to **Prusik** are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and versions are `MAJOR.MINOR.PATCH`.
 
+## [0.271.0] — A stopped release resumes from the session, and an unreadable publish run is not a failed one
+
+- **The publish watch reads the run's conclusion (fb-78e2394070e5).** In the 0.270.0 release, GitHub's jobs API returned HTTP 500 and `scripts/release.sh` printed `FAILED: publish run 44944316054 failed`, though the run had succeeded. `gh run watch --exit-status` exits non-zero both when the run fails and when gh cannot read it. The script now polls `gh run view --json status,conclusion`. `completed` with `success` goes on. Any other conclusion fails and names the conclusion. A failed read is retried, and each good read resets the count. After 10 failed reads in a row the script stops with `state unknown` and says that rerunning resumes; it never says the run failed.
+- **A release that stopped after its bump no longer locks the session out of resuming it (fb-b071cab60a5b).** Once the bump is committed, the source pin is ahead of the installed engine and every hook refuses. The refusal named `! scripts/release.sh` as the fix, so the operator had to type it. In the prusik source repo, while the pin is ahead of the installed engine, the pre-tool hook now lets through exactly one Bash call: the repo's `scripts/release.sh`, written relative to the call's cwd or absolute, with nothing before or after it. Arguments, redirections, chaining, pipes, backgrounding, substitution, another directory's release.sh and every other tool still refuse, and so do the other hooks. Adopter projects and a source repo behind the installed engine are unchanged. The refusal now names the command without `!`.
+- **Closure manifest.** `fb-78e2394070e5` and `fb-b071cab60a5b` join `_closures.json`, pinned at 0.271.0.
+
+## [0.270.0] — The charter-freshness advisory is retired
+
+- **Sprint-start no longer warns that the charter is stale (fb-14a0d4bf5863).** The advisory counted completed sprints since `design/product.md`'s mtime. At one adopter it fired at 7 consecutive sprint-starts and the charter was never revised: 0 true catches of 7. The second adopter never reached the threshold. The signal is content-blind: a stable product with a stable charter is flagged forever, and a checkout that touches the mtime silences it. The check, its `charter_freshness` config block and its comments are gone from the shipped config, and the layer is dropped from the product-fit layer list. Past `charter_freshness_fired` events and their labels still render in `prusik catches`.
+- **`prusik refresh` removes the shipped block from an adopter config.** A `charter_freshness` block that holds the last shipped default (`enabled: true`, `max_sprints_stale: 8`) is deleted, with the comment lines the template shipped about it, matched only as exact consecutive lines; every other byte of the file is kept. The ⊕ line says `-charter_freshness (retired; no longer read)`. A block set to anything else is the operator's: it is kept and refresh prints `! charter_freshness is no longer read — delete it by hand`. The content-loss check exempts exactly the keys this refresh retired, so any other dropped key still fails the refresh.
+- **In-process work bounds in the suite count CPU time, not the wall clock (fb-6dcd2bec99ad).** `test_a_long_command_stays_fast` asserted under 1s of wall-clock and failed twice in full-suite runs (1.51s; 0.1s alone), because a busy machine stretches wall time without the code doing more work. The bounds that time in-process parsing (the long-command, linear-cost and JUnit entity-bomb tests) now read `time.process_time()`, which other processes cannot inflate; a new test holds the bound with every core saturated. Bounds that time a subprocess or a deadline keep the wall clock, since that is what they measure.
+- **Closure manifest.** `fb-14a0d4bf5863` and `fb-6dcd2bec99ad` join `_closures.json`, pinned at 0.270.0.
+
+## [0.269.0] — Update brings a lagging pin current instead of being refused by it
+
+- **`prusik update` syncs a pin the engine is ahead of (fb-1d621fced521).** In an adopter pinned at 0.254.0 with 0.268.0 installed, the entrypoint's pin check refused `update` and said to run `prusik refresh` first, though update runs refresh itself. The refusal blocked the one command whose job is to fix the lag. `update` now gets through when the engine is AHEAD of the pin, and never when it is BEHIND. It syncs the pin before it does anything else, so the shipped-fix closer never runs against a lagging pin. Then it re-checks, and refuses with the entrypoint's message if the pin still mismatches. `gate sprint-start` and `update` share one sync-then-recheck rule, `refresh.sync_pin`. After its own sync, update does not refresh a second time.
+- **`prusik metrics` and `prusik catches` run when the engine is ahead of the pin.** They write nothing, so a newer engine reading an older project's ledger acts on nothing. `prusik catch`, which appends to the ledger, still refuses. When the engine is BEHIND the pin, every one of these commands refuses as before.
+- **Closure manifest.** `fb-1d621fced521` joins `_closures.json`, pinned at 0.269.0.
+
+## [0.268.0] — Update closes shipped findings that never had a ticket; filing says where feedback goes
+
+- **`prusik update` backfills missing tickets before it closes shipped fixes (fb-44c3b9054134).** A `.sprint/feedback.jsonl` record filed before per-finding tickets existed has no `findings/fb-<id>.json`. The closer read tickets only, so such a finding stayed open after its fix shipped. On 2026-11-20 one adopter carried 5 of them, all fixed in its pinned 0.254.0. The closer now runs the same idempotent create as `prusik feedback migrate` first, and says how many tickets it created. An existing ticket is returned untouched, never rewritten. A backfilled finding whose fix has not shipped stays open.
+- **No message claims feedback was delivered when it was not (fb-3f863869d9bb).** The session banner said a filed finding "rides to the maintainers", and filing and `--list` said it "rides the next export to HQ". Telemetry is pull-only: nothing leaves the repo unless the adopter shares `prusik report --export` or has set `feedback_sink`. The banner now says the finding is saved in this repo and that an export shares it. Filing prints the sink drop path it wrote, or, with no sink, that nothing leaves the repo until an export is shared.
+- **Closure manifest.** `fb-44c3b9054134` and `fb-3f863869d9bb` join `_closures.json`, pinned at 0.268.0.
+
+## [0.267.0] — The release script finishes an uncommitted hand-bump
+
+- **`scripts/release.sh` reads the bump from HEAD (fb-65f7eb5ea11b).** In the 0.264.0 release the operator bumped `prusik/__init__.py` and README.md by hand and staged them without committing. The pin refusal said to run `! scripts/release.sh`, but the script read the version from the working tree, took the bump as done and skipped step 1, then died at "the last commit touching prusik/__init__.py is not the 0.264.0 bump". Whether the bump happened is now read from HEAD. A dirty tree is accepted only when every dirty path is one of the two bump files and both its index and working-tree content are HEAD's or HEAD's bumped, by the same `bump` definition the script applies. In that case the files are reset to HEAD and the normal path runs: bump, suite, commit. Any other dirty content, including an operator's extra line in a bump file, is refused with "not clean" before anything is touched. The red-suite revert restores from HEAD, so a staged bump is reverted too.
+- **Closure manifest.** `fb-65f7eb5ea11b` joins `_closures.json`, pinned at 0.267.0.
+
+## [0.266.0] — A reviewer repeats a recorded capture by naming its phase
+
+- **`prusik gate capture --same-as PHASE` takes the command from the evidence (fb-4c17172a6c89).** Capture reuse matches only a byte-identical command, so regression-sentinel, which appended ` .` to the `solo_execute` pytest command, missed the green entry at the same tree and exec dir and re-ran the full suite (478s, identical result). Commands are not normalised, since that is unsafe for arbitrary shell lines. Instead, `--same-as Q` with no trailing command takes, verbatim, the one distinct green `--kind` command phase Q recorded in this exec dir, and capture continues as usual: reuse at the same tree, or a run of exactly that command after a change. It refuses with rc 2, running and writing nothing, when Q has no such entry (the message says what Q holds), when Q holds several distinct commands (the message lists them and says to drop `--same-as` and type one after `--`), when a command is also typed, and for `--kind policy`, which already reads its command from sprint-config. An entry recorded in another exec dir is never borrowed. The regression-sentinel spec tells it to capture the full suite with `--same-as solo_execute` in solo sprints.
+- **Closure manifest.** `fb-4c17172a6c89` joins `_closures.json`, pinned at 0.266.0.
+
+## [0.265.0] — A green capture is not re-run under its own phase
+
+- **A same-phase repeat reuses the phase's own entry (fb-6cbab0f48517).** Capture reuse (0.262.0) skipped the requested phase's own evidence file, so a second identical capture under one phase re-ran the suite: the operator captured `--phase regression`, then regression-sentinel ran the same capture on the same tree for an identical result (~300s). The phase's own file is now searched first. A green entry there with the same command, kind, exec dir and judged tree hash is the run already recorded: the command is not re-run, the evidence file is left as it is, `reviewer_execution_verified` is appended with `reused_from` naming the phase itself, and the output says so and names `--reset`, which still forces a fresh run. A red own entry, changed code, a `--junit` or `--baseline-*` request and `--reset` still run the command. The regression-sentinel spec says so.
+- **Closure manifest.** `fb-6cbab0f48517` joins `_closures.json`, pinned at 0.265.0.
+
+## [0.264.0] — The engine repo registers the packaged role library
+
+- **Role dispatch resolves in the engine repo (fb-d0717082827b).** `/sprint-start` and `/sprint-run` dispatch roles with `Agent(subagent_type=<role>)`, which Claude Code resolves from `.claude/agents/`. The engine repo had none (adopters get it from `prusik init`), so every manual dispatch failed with "Agent type not found" and the operator stood in a `general-purpose` agent without the role's tool limits at roughly ten times the spec's token budget. The engine's `.claude/agents` is now a relative symlink to `prusik/templates/.claude/agents`, so the shipped specs remain the one source of truth and each worktree resolves its own checkout's specs. A moat test rejects a copied directory.
+- **Closure manifest.** `fb-d0717082827b` joins `_closures.json`, pinned at 0.264.0.
+
+## [0.263.0] — The full-suite check credits a green capture of the tree it judges
+
+- **Capture proof is keyed by tree, not by phase window (fb-1f42f449f29d).** The full-suite check at building and reviewing exit counted a capture only when its ledger record fell inside the current phase, so a full suite captured green in `solo_execute` and reused by the reviewers drew "no green full-suite tests run ... this reviewing phase" for a proven tree, while an in-window capture stayed credited after the code changed. It now reads the feature's evidence entries: a prusik-captured tests entry with exit 0 and a positive count counts when its `worktree_hash` is the current hash for its phase's reviewer inputs, whichever phase took it. A proven `prove_run`, which records no tree hash, is still credited inside the phase window. The subset rule, the shared-test-infra block and the texts are unchanged.
+- **Closure manifest.** `fb-1f42f449f29d` joins `_closures.json`, pinned at 0.263.0.
+
+## [0.262.0] — A green capture credits every phase that judges the same tree
+
+- **A capture is not re-run under a second phase (fb-d39ef32820e4).** The reviewing gate reads only `regression.evidence.json`, so a green full-suite capture recorded under `solo_execute` was ignored and regression-sentinel re-ran the identical command on the same tree (red-on-fork-point: a second 4527-test run, about 4m38s). Before running, `prusik gate capture` now looks for a green entry another phase of the same feature recorded with the same command, kind and exec dir, at the tree hash the requested phase would stamp now (so `conventions`, which also judges `CLAUDE.md`, never matches a suite run). On a match it copies the entry into the requested phase's file with `reused_from`, appends `reviewer_execution_verified` with `reused_from` (the full-suite check credits it), prints that the command was not re-run, and exits 0. A red source, a `--junit`/`--baseline-*`/`--reset` request, a source entry with `junit_files` or `baseline`, the phase's own earlier entries and an unreadable file never reuse. A fresh run and a reuse share one record path (`_record_capture`). The regression-sentinel spec says so.
+- **Closure manifest.** `fb-d39ef32820e4` joins `_closures.json`, pinned at 0.262.0.
+
+## [0.261.0] — A RED baseline is the sprint's tests failing on the fork point
+
+- **RED runs on the fork point (fb-1a5daf111f19).** prove-red used to run each verify at the project root, and drive called it before any builder, so a new test file was absent and pytest's exit 4 ("file not found") was recorded as a load-bearing RED. With feature worktrees, prove-red now builds a temporary detached worktree at their recorded fork point, copies in every test file the sprint changed (committed, uncommitted or untracked; a deleted one is removed), and runs the verify there, so the sprint's tests run against the code they were written to change, with the tree's own code first on `PYTHONPATH`. The temp worktree is removed and pruned whatever happens. Worktrees with different fork points, a missing fork point, or two worktrees holding different copies of one test path fail closed (rc 2). The `criterion_red_baseline` record names `tree` (`fork-point` or `root`), and on the fork point `base` and `test_files`. Without a feature worktree it runs at the root as before.
+- **No verdict is not RED.** For a verify that runs pytest (directly, as `python* -m pytest`, or behind `uv`/`poetry`/`pipenv`/`pdm`/`hatch run`), exit 3, 4 and 5 record `criterion_prove_red_no_verdict` and capture no baseline (rc 1); so do the shell's 126/127 (command not found in the tree) for any verify, and a fork-point run where the sprint changed no test file (the verify does not run). A collection error (exit 2) is still RED.
+- **drive captures RED after the build.** `solo_execute` and `building` call prove-red after the builders commit and before the suite proof. The `/sprint-run` and `/sprint-start` steps, the trivial-lane hint and the `prove-red` help say to run it once the tests are written.
+- **One test-path rule.** `prusik/testfiles.is_test_path` replaces the three copies in `absence`, `deferred_tier` and `test_reach`, which disagreed (`test_reach` missed `test_x.py` outside `tests/`; `deferred_tier` ignored test directories). Given the tree, a name-matched module inside a Python package (`prusik/test_reach.py`) is source, not a test.
+- **The release owns the pin, at scoping (fb-944e75f3e6e6).** brief-lint reports `[release-owned]` (rc 1) for a `## Success criteria` line pairing the project's pin (`__version__` for a source pin, the manifest path for a manifest pin) with a digit version, with the same wording as the pin gate's refusal (`pin.RELEASE_OWNS_BUMP`). The brief-critic spec says the same.
+- **Closure manifest.** `fb-1a5daf111f19` and `fb-944e75f3e6e6` join `_closures.json`, pinned at 0.261.0.
+
+## [0.260.1] — Commands behind a wrapper are named
+
+- **A wrapper no longer hides a command (fb-0e678051f98e).** `deny_commands` and the shared-tree git check read the command past `command`, `builtin`, `exec`, `nohup`, `time`, `env`, `sudo`, `doas`, `nice`, `timeout`, `stdbuf` and `xargs`, through a chain of them, and the command after each `find -exec`, `-execdir`, `-ok` and `-okdir`. A phase that denies `git push` now denies `env git push`, `sudo -u me git push` and `find . -exec git push \;`; `env git commit` in the shared tree counts as a shared-tree mutation. Each wrapper's value flags, `NAME=value` words and `timeout`'s duration are read as such, so `sudo -u git ls` names no `git`; `command -v git` runs nothing. A flag the reader doesn't know, or a word the command line never set (`env $X git push`), is read both ways, so the reader over-reads and never under-reads.
+- **A wrapped shell's heredoc is code.** `sudo bash <<EOF`, `env sh -c '...'`, and `cat <<EOF | env bash` read the body as the code it is.
+- **Closure manifest.** `fb-331f8487c548`, `fb-9b48baaee117` and `fb-a0dd3c924838` (fixed in 0.259.0, moat tests tagged after it) join `_closures.json`, pinned at 0.260.1.
+- **Out of scope.** Write targets behind a wrapper stay with the observed-writes tree diff; `builtin cd` does not move the tracked directory; `chroot`, `ssh` and `watch` are not read.
+
+## [0.260.0] — The writer lease follows its holder's life and hands off to drive
+
+- **A dead holder no longer holds the lease (fb-702c70a3971f).** The lease records the holder's host process (Claude Code's `CLAUDE_PID`, plus its start time so a reused pid is not mistaken for it). A lease whose host process is gone is taken over at the next acquire, without waiting out the 30-minute TTL, with ledger `writer_lease_stolen_dead`. `foreign_holder` and `live_owner` use the same rule. An unreadable start time or a permission error counts as alive; a lease with no recorded process keeps the TTL rule.
+- **`prusik drive` takes over its own sprint (fb-ff93b3641749).** `sprint-start` stamps the holder's lease with the feature. `prusik drive <feature>` takes a live lease held by a session working that feature, when no drive for it runs, with ledger `writer_lease_handed_off`. The former holder's writes are denied with a message naming drive and the feature. Any other live holder still escalates `writer_busy`; drive's exit still releases the lease.
+- **The Stop hook does not block after the hand-off (fb-361ec4acd0ee).** While the lease is stamped for drive on the sprint's feature and the session has not written since, the first phase's exit artifacts are not required; a later write clears the stamp.
+
+## [0.259.0] — Bash writes are checked by what changed in the tree
+
+- **Observed writes (fb-aa7a6121fcee, fb-c1d2d8dcabac, fb-16c859a406b9, fb-40a8a578d8e2).** After each Bash call in a sprint, or while another session holds the single-writer lease, prusik compares the main tree before and after the call, by content and not by command text. It reports every changed path the phase may not write, and every change made under a foreign lease, in that call's PostToolUse output and as an `observed_write_reported` ledger event. `gate advance` refuses to leave a phase while a path changed since phase entry is outside the phase's writable set. Phase-entry baselines live in `.sprint/observed-writes/baseline.json`; the fix-round assembly is folded into the baseline.
+- **Brief deviations.** Prior content is the sha256 recorded at snapshot time, not `git ls-files -s`, so the hooks spawn nothing before the call. Non-git projects read tree state through the same walk.
+- **drive** uses the same primitive: a touch-only spawn no longer escalates `tree_written`, and an unreadable tree escalates `tree_unreadable`.
+- **Feedback.** `findings/**` is always writable, so `prusik feedback` works in every phase.
+- **Accepted misses.** A write that restores both mtime and size exactly; lease-case writes to always-writable dirs (`.sprint`, `reports`, `briefs`, `findings`); background Bash writes after the host returns. A write-then-fail call is reported on its own call through `PostToolUseFailure`; a call whose post hook never ran is reported as an orphan on a later checked call.
+
+## [0.258.0] — A reused worktree must be on this feature's branch
+
+- **Worktree creation refuses another feature's branch (fb-58581f22d51e).** `worktrees.create`
+  reused an existing `worktrees/<role>` after only recording its fork point, without checking
+  which branch it had checked out. A worktree left on a merged `sprint/<other>-<role>` branch
+  would have been built on, and the kept `sprint/<feature>-<role>` work skipped. It now raises
+  when the branch is not `sprint/<feature>-<role>`, naming both branches and the remedy, before
+  any write: the worktree, its branch and its fork point stay as they were. `prusik gate
+  worktree-add` exits 2 with the reason and `prusik drive` escalates `spawn_failed`.
+
+## [0.257.0] — Builders keep their tier at any stakes level
+
+- **Stakes no longer lift builder roles (fb-2f3eb3b58869).** High stakes moved every bounded
+  role up one class, builders included, so a high-stakes sprint ran backend-builder,
+  frontend-builder, solo-builder and test-writer on the top model: observed-writes scored 6 and
+  spent $12 of $31.68 on them. Tests, gates and reviewers check what a builder produces, so a
+  weaker builder costs a fix round, not an escaped defect. The four builder roles are now
+  `model_tier.BUILDER_ROLES` and keep their base class (`bounded`) at every stakes level, shown
+  as `source: fixed`, and resolve without triage. The roles that judge the work
+  (regression-sentinel, conventions-enforcer, integrator, the critics, feature-planner) still
+  move with stakes. A plan's `## Model tiers` item can still lift a builder, with its reason.
+
+## [0.256.0] — drive runs from a plain shell, and every stop is a hand-off
+
+- **Drive releases its writer lease on every exit (fb-d50f2764de21).** A drive run from a
+  shell held the lease as a random `drive-<uuid>` that outlived the process, so the next run,
+  or a fresh session writing the fix, was `writer_busy` for up to 30 minutes. Drive now
+  releases the lease at exit, complete or escalated, through `main_writer.release_if_held`,
+  which leaves a lease anyone else holds untouched. The session-cap-only hand-off is gone:
+  release is the one path.
+- **An escalation is a self-contained file.** `reports/<f>/drive-escalation.json` carries
+  `next` (what to do, written for a reader holding only that file) and `resume`
+  (`prusik drive <f>`, or null when only the user decides); stdout prints both. The remedy
+  text lives once, in drive's table keyed by every escalation kind; `/sprint-run` points at
+  `next` instead of restating it.
+- **A fresh session is told.** The SessionStart banner names a pending escalation of the
+  active sprint: its kind, phase and file.
+- **The shell is the default host.** `/sprint-run` Step 3 hands `prusik drive` to the user to
+  run in a plain terminal and ends the turn. A session hosting drive paid to re-read its own
+  context on every turn, and in observed-writes attempt 1 that cost more than the builders.
+  `drive.session_budget_usd` still caps a session that hosts it.
+
+## [0.255.0] — a sprint's cost counts only its current attempt
+
+- **A re-started feature is no longer charged for its dead attempt (fb-cb855f56b857).**
+  `usage.measure(feature)` summed every phase window the feature had ever had, so the
+  observed-writes redo escalated `budget_exceeded` in scoping at $31.34 against its $19 cap,
+  about $29 of it the attempt abandoned two days earlier. An attempt is now one sprint: the
+  ledger walk splits a feature's windows at its `sprint_abandoned` and `sprint_complete`, and
+  the briefing a `sprint_started` consumes joins the new attempt. Drive's caps, the watchdog,
+  the advance phase-usage line, sprint-complete's recorded actuals and `prusik cost` measure the
+  current attempt. Spend inside it that crosses a cap still escalates.
+- **Earlier attempts stay visible, never charged.** `prusik cost` and the budget escalation add
+  one line naming the earlier attempts and their cost, marked as not counted against the cap.
+  `prusik cost <feature> --all-attempts` reports every attempt. `prusik effort` is unchanged.
+
+## [0.254.0] — a builder can stop and hand back, and an empty build never advances
+
+- **A builder can stop and hand back to a person (fb-1e4da436fcfc).** A plan could bind a
+  builder to STOP and escalate, but nothing carried the stop: drive proved the suite and
+  advanced. A builder now writes `reports/<f>/stop-<role>.txt` (first line: the reason) and
+  ends its turn, and drive escalates `builder_stopped` with that reason, before proving
+  anything. Drive clears that role's stop file before each spawn of it, so a stop that was
+  resolved never escalates again.
+- **A builder that commits nothing escalates `empty_build` (fb-1e4da436fcfc).** A builder that
+  stopped with nothing built left the suite green on the old code, so the sprint advanced to
+  reviewing on an empty build. After each build spawn (team builders and solo-builder), drive
+  compares the branch tip to the worktree's recorded fork point. If they are equal, drive
+  escalates and does not record the builder as done. This is a drive-computed check, so it
+  holds whatever the agent reports.
+- **Builders spend context deliberately (fb-4a170f4332ec).** One solo build took 86 turns at
+  about 139K context each, about 11.9M tokens processed, while its peak context was about
+  190K. Many turns were the builder being woken for its own background test runs, and it read
+  files of more than 4000 lines whole. Every builder spec now says the same thing: run bounded
+  verifications in the foreground, find code with Grep and read slices with offset/limit, and
+  batch independent calls.
+
+## [0.253.0] — a sprint branch that moves the version pin is refused at hand-off
+
+- **The gate refuses a builder change to the version pin (fb-dc6e3239ce99).** A plan told
+  backend-builder to bump `__version__`; once merged, the checkout was ahead of the installed
+  engine and the pin gate refused every Bash, Edit, Write and Stop until a user `!` command
+  reverted it. `gate advance` out of building, solo_execute and reviewing now refuses a feature
+  worktree whose branch changes the pin against its recorded fork point (a non-git mirror:
+  against the project's pin file), naming the file, the versions and the revert, under the new
+  gate class `pin_moved`. The shared tree is untouched, so the session can still act. A release
+  that moves main after the fork is not counted against the branch.
+- **The specs say it first.** backend-, frontend- and solo-builder never change prusik's pin
+  (`.claude/.prusik-manifest.json`, or `__version__` in the prusik repo) even if told to, and
+  plan-critic rejects a plan that bumps it. The release owns the bump.
+
+## [0.252.0] — `prusik drive` builds the solo lane itself, on a tier-resolved `solo-builder`
+
+- **Solo build and solo fix rounds run in drive (fb-0653168f8417).** Triage-solo no longer
+  hands the build back: drive's new `solo_execute` step captures RED, creates `worktrees/solo`
+  (fork point recorded before the spawn, fb-95d0c641cd90), spawns the packaged `solo-builder`
+  role with its model from `tier resolve` (bounded class, never the calling session's model),
+  proves the suite and advances to reviewing. A reviewer FAIL on a solo sprint spawns
+  `solo-builder` for the fix round. `solo_handback` is removed.
+- **The trivial lane stays manual.** `_lane()` classifies trivial/solo/team from the ledger;
+  a trivial sprint's fix round escalates the new `trivial_fix` kind and never spawns a builder.
+  `_prove_combined` takes `(agent_role, worktree)` pairs.
+
+## [0.251.0] — a scope verdict covers the module list its critic judged; the engine releases in one command
+
+- **A scope verdict is bound to `## Modules touched` (fb-809e62a470ec).** The critic verdict
+  hash left `## Modules touched` out of every artifact. Only plan-critic treats that section
+  as derived; scope-critic judges scope.md's module list (checks 2, 3, 5, 8, 9). An APPROVED
+  scope therefore carried forward through any rewrite of the list, including undoing a change
+  the critic had forced. Changes:
+  - Each artifact schema declares the sections its critic does not judge (`critic_judged:
+    false`). The hash reads that declaration for the critic that recorded the verdict.
+    plan.md's `## Modules touched` stays excluded. scope.md's is hashed. An artifact with no
+    schema, such as a folded-in CLAUDE.md, hashes every section.
+  - A test checks that each critic spec agrees with its schema: an excluded section is
+    described in the spec as excluded, and no numbered check judges an excluded section.
+  - Upgrading invalidates scope verdicts recorded under the old hash. Each scope-critic
+    re-runs once.
+- **`scripts/release.sh` releases the engine in one command (fb-c713dc6530a9).** In this
+  repo the pin is `prusik/__init__.py`. Once the bump was committed, the installed engine was
+  behind the pin and every hook refused, so push, release, publish and install had to be
+  relayed to the operator. The script takes the version, title and notes from the top
+  CHANGELOG heading and refuses a dirty tree. It bumps the version and the README Action pin,
+  then runs the full suite on that tree and reverts the bump if the suite fails. It then
+  commits, pushes, creates the GitHub release, watches the publish run, waits for PyPI, and
+  installs into the interpreter on bare `prusik`'s shebang. Rerunning resumes from the first
+  step not yet done. In the source repo, the refusal for a bumped checkout names the script
+  (`!` runs it outside hooks) instead of an editable install of unreleased code.
+  - Closure rows and moat tags are committed before the bump, so `scripts/regen_closures.py`
+    and `prusik feedback harvest` stamp the version under development. That is the top
+    CHANGELOG heading when it is newer than `prusik/__init__.py`, otherwise `__init__`'s
+    version. Both still refuse a version origin has already released.
+
+## [0.250.0] — review rounds judge what the builder changed; solo fix rounds hand back; a slow suite is not a failing one
+
+- **The builder change set includes committed work (fb-109c7034f558).** Boundary, blast and
+  absence checks diffed a worktree against its own HEAD. drive tells builders to commit, so
+  on a drive sprint those checks saw nothing. Changes:
+  - One change set: files that differ between a worktree's fork point and its working tree.
+    It covers committed, staged, unstaged, untracked-not-ignored and deleted files. Gitignored
+    files are never in it.
+  - The fork point is the git ref `refs/prusik/base/<branch>`. It is written by the one
+    function that creates sprint worktrees, which is used by drive, the solo hand-back and
+    the new `prusik gate worktree-add --feature <f> --role <r>`. It is overwritten on every
+    `-B` re-fork and kept for a reused branch, so it stays correct when the shared tree moves
+    and after the branch is merged.
+  - A worktree with no recorded base (hand-made, or detached HEAD) is refused with a reason
+    naming `gate worktree-add`. It is never diffed against HEAD. sprint-complete's
+    map-staleness check no longer swallows that as "nothing changed".
+  - `prusik gate changed-files --feature <f>` prints the change set. The conventions-enforcer
+    reads it instead of `find worktrees/ -type f`, which counted caches another reviewer's
+    run wrote (fb-e4f46ed05574).
+- **A solo sprint's fix round hands back (fb-e4f46ed05574).** On a reviewer FAIL, drive read
+  plan.md for builder roles; a solo sprint has none, so it escalated `spawn_failed`. drive now
+  starts the round and escalates `solo_handback`, naming the failing report and
+  `worktrees/solo/`. Re-running drive ends the round and re-reviews.
+- **A per-criterion timeout, and a timeout is an instrument limit (fb-32d2fbb70859).**
+  - A criterion may declare `timeout_sec` (1–7200, default 300). One helper applies it in
+    sprint-complete, prove-red and `criterion resolve`.
+  - A timeout still fails closed. It is recorded `timed_out`, shown as `TIMEOUT` (not `FAIL`),
+    and names the key that raises it. prove-red never records a timeout as a RED baseline.
+- **Upgrading:**
+  - A sprint worktree created by hand or by an older engine is refused by the boundary checks
+    until you record it: `prusik gate worktree-add --feature <f> --role <r>`.
+  - `criterion resolve` used a 600s timeout; it now uses the shared 300s default. Set
+    `timeout_sec` on a criterion that needs longer.
+
+## [0.249.0] — every prusik checks itself against the project's pin before it acts
+
+- **Which prusik runs is a checked fact, not an accident of PATH or cwd (fb-f381d16021db).**
+  Hooks and agents took the first `prusik` on PATH, and drive's children could import a
+  `prusik/` package from the project root. One observed-writes drive mixed 0.245.0 and
+  0.247.0 and nothing noticed. Changes:
+  - A project's pin is its deployed surface version in `.claude/.prusik-manifest.json`. In
+    the prusik source repo it is `prusik/__init__.py`'s version. A directory with neither is
+    unchecked; a manifest that can't be read refuses.
+  - Every entrypoint, hooks included, checks before it acts and exits 2 on a mismatch. Behind
+    the pin always refuses. Ahead refuses unless the project set `auto_refresh_on_skew: false`.
+    `--version`, help, `init`, `refresh`, `doctor`, `uninstall` and `feedback` are exempt.
+    Stop under `stop_hook_active` exits 0, so it cannot loop.
+  - `gate sprint-start` while ahead auto-syncs the template surface, re-checks, and refuses if
+    the pin still mismatches.
+  - The refusal names the running version and its import path, the pin and its file, and the
+    fix as a `!` command, because a refused PreToolUse blocks the agent's own Bash.
+  - drive and `hook_bench` launch children through one launcher. The child's env names the
+    parent's package (`PRUSIK_ORIGIN`) and sets `PYTHONSAFEPATH=1`; a child that imported a
+    different `prusik` refuses, naming both paths.
+  - `prusik doctor` reports the pin, the running engine and what bare `prusik` resolves to on
+    PATH, and exits 1 when the PATH prusik is not the pin. The fix follows its direction:
+    older installs the pin, newer refreshes the project.
+  - Hook cost: median pre-tool latency +1.3 ms (56.4 vs 55.1 ms, interleaved n=40).
+- **Upgrading:** an older `prusik` left on PATH has no check. Run `prusik doctor` in each
+  project after upgrading; it fails until bare `prusik` is the pinned version.
+
+## [0.248.0] — budgets cap measured cost in USD, priced per model
+
+- **Every spend cap is now in dollars (fb-1d6f8de5b8d3).** Budgets compared raw tokens with
+  every category counted as 1, so context re-reads tripped caps their cost never came near:
+  pinned-engine was 17.1M tokens, 96.5% cache reads, about $9.50, and drive stopped it
+  against an 8M-token cap. An Opus token and a Haiku token counted the same. Changes:
+  - `drive.budget_usd` (required), a phase's `budget_usd` and `drive.session_budget_usd`
+    replace the `budget_tokens` keys. They compare measured cost at API list price, not a
+    claude.ai plan limit. `prusik drive`, the watchdog, `gate advance` and the phase display
+    all use them.
+  - `prusik/prices.json` is the one price table, read from the official pricing page on
+    2026-11-16 and shipped in the wheel. Each response is priced by its own model. Cache
+    writes are priced per TTL from the transcript's 5m/1h split. A write with no split is
+    priced at the 1h rate and counted in `cache_write_unsplit`.
+  - A model that is not in the table makes the cost unmeasured, naming the model. It is never
+    priced at 0 or by a neighbour, and drive, the watchdog and `gate advance` all stop or say
+    so.
+  - Escalations and budget messages show the cost, the cap, the cost by role and the raw
+    tokens by category. `prusik effort`, the usage rollup and `sprint-complete` keep the
+    tokens and add `cost_usd`. A snapshot recorded before this release has no cost, and the
+    rollup treats it as unmeasured, not zero.
+- **One spend report, and `prusik cost` prints it (fb-1d6f8de5b8d3).** `usage.spend_report`
+  renders a measured usage as raw tokens by category, cost by category, role, phase and model,
+  the multiplier (raw tokens per input-equivalent token, the measured cost over each row's own
+  input price) and the effective USD per million raw tokens. Budget escalations, the watchdog,
+  `sprint-complete`, the phase line and `prusik effort` (a `mult` column) all use it, and
+  `spend_detail` is gone. `prusik cost <feature> [--phase P] [--session S] [--json]` prints it
+  on demand and exits 2 with the reason when the cost is unmeasured, never `$0`.
+- **A leftover `budget_tokens` key is refused with exit 2.** The message names the key, its
+  file and the `budget_usd` key that replaces it. Nothing is converted, because a token count
+  has no single price. `prusik refresh` removes the template-default `budget_tokens` values
+  and lists any you set for you to convert; its exit code is unchanged.
+- **Defaults come from this repo's transcripts.** `drive.budget_usd` 19 and the phase
+  `budget_usd` values (planning 7, solo_execute 3, building 10, reviewing 8) are the p90
+  per-sprint (or per-phase) cost of 40 completed sprints, rounded up to the next dollar. The
+  derivation is in `reports/cost-budget/defaults-derivation.txt`.
+
+## [0.247.0] — drive spends against a cap, and a stopped sprint can be abandoned
+
+- **Drive enforces a token budget.** The observed-writes sprint reached 49.9M tokens against
+  an 8M target before a person stopped it. The budget lines printed along the way never
+  stopped anything. Changes:
+  - `drive.budget_tokens` is now required, and drive exits 2 without it.
+  - Before and after every spawn, drive measures the feature's spend. It escalates
+    `budget_exceeded` at the first cap crossed: the sprint's, the current phase's
+    `budget_tokens`, or `drive.session_budget_tokens` for the host session running drive.
+  - A session-cap stop releases that session's writer lease, so a fresh session can resume.
+  - A spend drive cannot read escalates `budget_unmeasurable`. The one exception is before
+    drive's first spawn, when no session is registered yet and nothing has been spent.
+- **`prusik gate sprint-abandon --feature F --reason R`.** A sprint stopped mid-phase kept its
+  write rules and push denial over the checkout until it completed. The only other exit,
+  `sprint-start --force-clean`, opens a new sprint whose phase restricts writes too. Abandon:
+  - clears the phase state, reaps any open fix-round, lifts a pause and releases the writer
+    lease;
+  - records `sprint_abandoned`, which no completion metric counts;
+  - keeps the sprint's `sprint/F-*` branches and worktrees;
+  - is refused while a running drive owns the sprint.
+- **A resume no longer re-spawns a finished builder (fb-1e4da436fcfc).** Drive records each
+  builder's branch tip once its spawn passes every check. Within the same visit to building,
+  it skips that builder while the tip is unchanged.
+- **The building suite is proven on the merged builder branches (fb-1e4da436fcfc).** A plan
+  that splits code and tests across builders leaves each branch red on its own. Drive now
+  merges every builder branch into one scratch worktree outside the project, proves the
+  suite there once, and removes the scratch worktree afterwards.
+- **Builder worktrees recover from an earlier attempt.** A worktree directory deleted without
+  `git worktree remove` no longer blocks the next `git worktree add`. A leftover branch with
+  commits of its own is reused as is, and one with none restarts from HEAD.
+- **Drive reads plan role bullets in the form the template prescribes**
+  (`- backend-builder → <modules>`), as well as the bold form.
+
+## [0.246.0] — the solo lanes capture RED before the build
+
+- **The solo lanes capture the RED baseline before the build (fb-221b8b5df7e6).** When triage
+  chose solo, drive handed the sprint back without running `prove-red`, which it ran only in
+  `building`. The missing baseline first surfaced at `sprint-complete`, after integration, when
+  the old code was gone and no honest RED capture was possible. Two fixes:
+  - drive's `solo_handback` now runs `prove-red` while the shared tree is still pre-change. A
+    capture that records nothing escalates `prove_red_failed`.
+  - Leaving `building` or `solo_execute` is refused until every local `prove_red` criterion has
+    a baseline for its current verify. This covers the trivial lane and the manual solo path,
+    and the block names `prusik gate prove-red --feature F`, which is still honest there
+    because the shared tree changes only at `integrating`.
+- **Pushing commits that change only non-test inputs no longer reruns the suite
+  (fb-be2b998c642c).** `scripts/pre-push.sh` carries a recorded suite pass across commits whose
+  changes fall entirely under the paths declared in `scripts/non-test-inputs.txt` (findings
+  tickets and the like). A findings-only push now takes about 2s instead of about 3m.
+
+## [0.245.0] — the shared tree is checked by state, and drive owns its phases
+
+- **A write the gate can't read from a command's text still halts drive (fb-1303f39d14a6).** In
+  the 0.244.0 sprint, regression-sentinel ran `git diff main...<builder branch> | git apply` in the
+  project root during reviewing, where only `reports/<f>/**` is writable. The gate missed it and
+  the builder's diff landed in the main tree. Two fixes:
+  - drive now records the shared tree (git's tracked and untracked-not-ignored files, or a walk
+    outside git) before and after every spawn. A file added, removed or rewritten outside the
+    phase's writable set escalates the new kind `tree_written`, whatever wrote it. The files are
+    left in place for a person to judge.
+  - The gate reads the git subcommands that rewrite the work tree (`apply`, `checkout`,
+    `restore`, `merge`, `stash` pop/apply/push, `reset --hard`, `cherry-pick`, `revert`,
+    `rebase`, `pull`, `switch`, `am`, `clean`, `rm`, `mv`), and `patch`, as writes to the whole
+    tree they run in. That is a builder's own `worktrees/<role>` or the project root. The
+    read-only forms (`apply --check`/`--cached`, `stash list`, a mixed `reset`, `clean -n`,
+    `restore --staged`, `rm --cached`) write nothing. Real git and patch are the test oracle for
+    every case.
+  - regression-sentinel's spec told it to "stage representative builder files into the project
+    tree". It now tests the integrated code in a scratch `git worktree` outside the project.
+- **The stop hook stays quiet while drive owns the phase (fb-5861062129e7).** The 0.244.0 sprint
+  lost 8 main turns to stop-hook blocks while drive worked in the background, about 100K context
+  re-read each. drive now records itself (pid and feature) in the writer lease while it runs. The
+  stop hook defers every exit artifact while that process is alive and the lease is fresh, and
+  never blocks a session the lease delegated to. A dead, stale or other-feature driver still
+  blocks.
+- **`prusik feedback harvest` refuses once the version is released (fb-cb544c3dd67d).** It
+  tagged a moat test after 0.244.0 was cut, which broke the closures manifest that regen then
+  refused to rebuild. In a repo that ships `prusik/_closures.json`, harvest now uses the same
+  origin-tag check as `scripts/regen_closures.py` (`changelog.release_state`), and fails closed
+  when origin can't be reached.
+
+## [0.244.0] — drive runs scoping through plan approval
+
+- **`prusik drive` takes over at `scoping` (fb-f358daf6e022).** The first driven sprint spent half
+  its tokens in the main thread, mostly in scoping and planning, where each critic round re-read
+  the main session's 100–150K context. drive now runs scoping, the scope-critic rounds, triage,
+  the planner and the plan-critic rounds itself. Each runs headless in a fresh session that works
+  from the files on disk. One bounded author/critic loop serves both scope and plan. A gate
+  failure sends the gate's errors back to the author. A REJECTED verdict sends the author the path
+  to the critic's report, never the text. `drive.design_rounds` (default 3) caps the rounds; at
+  the cap drive escalates `scope_rejected` or `plan_rejected`. A stale author or critic output
+  fails closed. Triage `solo` stops with `solo_handback`, `reject` escalates `triage_rejected`,
+  and drive refuses a trivial-lane sprint before the plan. `sprint-run` now hands off to drive
+  right after sprint-init.
+- **A gate deny the role recovered from no longer halts the sprint (fb-a5ef442478e8).**
+  `gate_blocked` events record the hook's session id. drive matches a spawn's denials against
+  them and goes on (ledger `drive_gate_denials`) when every denial matches. Any unmatched denial
+  still escalates `permission_denied`.
+
+## [0.243.0] — JUnit XML reports are execution evidence
+
+- **`prove`, criteria and `gate capture` read JUnit XML (HQ backlog C1).** Test evidence came only
+  from pytest and vitest stdout, so an honest green Gradle run read as "0 executed". `prusik prove
+  --junit <glob>`, a criterion's `junit: <glob>` (with `kind: tests`) and `gate capture --junit
+  <glob>` now take the executed count, the failing tests and the skipped tests from the reports the
+  run itself wrote. One reader in `evidence.py` serves all three: each `<testcase>` counts once
+  however suites nest, and only files modified at or after the run started count, so an earlier
+  run's report can't prove this one. A malformed report or one with a DOCTYPE fails closed and names
+  the file. `--json` and `--sarif` (run-level properties, so a proven run carries them too) include
+  `junit_files`, `failed_tests` and `skipped_tests`. The GitHub Action takes a `junit` input. A
+  Gradle or Maven run that proves nothing without `--junit` gets a reason naming the flag and the
+  runner's default report glob. Reports must land in a gitignored directory (`build/`, `target/`);
+  reports that change the judged tree mid-capture are refused, not recorded (fb-511273152fe7).
+- **sprint-init no longer requires agents to be pre-approved to push (fb-6569762978f2).** The
+  permissions baseline that `gate sprint-init` hard-requires, and that the shipped template allows,
+  included `git push`, `curl`, `docker` and `docker-compose`. No sprint role needs them: building
+  and solo phases deny `git push`, and the integrator pushes only when the operator authorizes it.
+  A project that removed them to keep pushes operator-gated could not start a sprint. They now sit
+  in `permissions.OPT_IN_ALLOW` (with `wget`): not required, not in the template, and listed by
+  `prusik permissions audit` as opt-in. Existing projects keep whatever they already allow.
+
+## [0.242.0] — A sprint runs from its plan to complete in code
+
+- **`prusik drive <feature>` runs the sprint after planning (fb-13faaeb53496).** The orchestrator
+  was an LLM session that carried every role's prompts, reports and gate output, and a sprint's
+  main thread was most of its cost. Drive is a state machine: it runs `gate plan`, spawns
+  plan-critic, runs `prove-red` once before the first builder, spawns the builders the plan names,
+  proves the full suite (`drive.suite_command`) before `advance reviewing`, runs the reviewers and
+  fix rounds to the cap, spawns the integrator and closes with `gate sprint-complete`. Each role
+  is spawned headless through the platform adapter (`claude -p`, permission mode auto, prompts
+  answered by nobody) with its tier model and the auth `drive.auth` names; if the session would use
+  the other auth, drive stops before any spawn. A report only counts when it is newer than the spawn
+  that should have written it, and a fix round left open by an earlier run is resumed, not
+  restarted. At a judgement point it writes `reports/<feature>/drive-escalation.json` and exits 3;
+  it exits 2 when the sprint is not drivable. Stdout is the auth line, one line per phase and the
+  completion or escalation block; everything else is in `reports/<feature>/drive.log`.
+- **Spawned sessions write under the driver's lease.** `main_writer.delegate` records the session
+  drive spawns as a delegate of the live holder, and a delegate's write refreshes the lease without
+  changing its holder. `heartbeat` keeps the lease live during a long spawn, since a builder's
+  worktree writes never refresh it. A delegate never outlives its holder.
+- **Usage names the role of a spawned session.** `usage.tag_session` records the role and feature,
+  and its main-thread rows are attributed to that role instead of `main`.
+- **`gate advance` removes the worktree caches that are tool output (fb-f0c2851ea5f9).** A
+  `.ruff_cache`, `.pytest_cache`, `.mypy_cache` or `__pycache__` in a worktree is deleted when
+  leaving building, solo_execute or reviewing, and the advance prints what it removed and records
+  `worktree_caches_removed`. `.tox`, `.cache` and `.coverage` can hold real content and still block.
+- `/sprint-run` hands the sprint to `prusik drive` after `gate plan` passes. The sprint-config
+  template gains a `drive:` block (`auth`, `spawn_timeout_min`, `suite_command`).
+
+## [0.241.1] — Worktree suites test the worktree
+
+- **Subprocesses the suite spawns import the checkout under test (fb-b5ac5594db55).**
+  `tests/conftest.py` puts its own repo root first on `PYTHONPATH` for the whole session and keeps
+  prior entries after it. Before, a `sys.executable` child imported prusik from the venv's
+  editable install, which is the main checkout, so hook-probe tests in a worktree judged main's
+  code and stayed green over a worktree regression. Three per-file `PYTHONPATH` patches are
+  removed, and a test fails if one returns.
+
+## [0.241.0] — Three sprint-cost terms
+
+- **The Stop hook stays silent while the reviewer that owns the missing artifact is working
+  (fb-0fbea010311c).** When every missing exit artifact is a reviewer verdict whose owner was
+  spawned since the phase was entered and has not written its report since, the stop passes
+  without a reminder and without a record. Any other missing artifact still blocks as before.
+- **scope-critic's tier follows the scope (fb-9aaa814f7b3b).** It resolves from `scope.md`'s size
+  and the stakes computed before triage: `bounded` for size S or M below high stakes, else
+  `high_stakes`. A missing or malformed `scope.md` fails closed in the standard lane; the
+  trivial lane is unchanged. The `tier_resolved` event now records each role's reason.
+- **Leaving planning in a grown session says so (fb-9dac611d867c).** Past 40,000 tokens above the
+  session's first turn, the advance out of planning prints a plan-boundary line naming
+  `design/<feature>/plan.md` and `/compact`, and records `plan_boundary_advised`.
+
+## [0.240.0] — A grown session says so
+
+- **sprint-start and every successful advance warn when the session has grown (fb-164e3509dce5).**
+  A trivial sprint cost 12.9M tokens because it ran in a session that had already carried a whole
+  sprint, so every turn re-read that context; fresh, it cost 2.5M. When the current host session's
+  latest main-thread turn reads more than 120,000 tokens above its first turn, prusik prints one
+  advisory line naming the context, the growth, and `briefs/<feature>.md` plus the ledger as what a
+  fresh session resumes from, and appends a `session_size_warned` ledger event (feature, phase,
+  context, growth). Growth, not absolute size, so a larger system prompt is not warned for its
+  baseline; the threshold comes from this repo's transcripts (a fresh session starts 26K-87K above
+  its first turn, one that carried a sprint 147K-273K). The session is the host's own: the platform
+  adapter gained `current_session_id` (Claude Code's `CLAUDE_CODE_SESSION_ID`) and the transcript
+  comes from the session registry; outside a host session nothing is printed. A session whose
+  transcript is unregistered, unreadable or empty prints one `UNMEASURED` line with the reason.
+  Subagent files are excluded. It never blocks and never changes an exit code.
+- **Each sprint records its peak.** The `sprint_complete` usage snapshot carries `peak_context`,
+  the largest main-thread context of any response inside the sprint's phase windows; the rollup
+  carries it per sprint, and `prusik effort` shows a `peak` column and `peak_context` per feature
+  in `--json`. A sprint completed earlier, or unmeasured, shows `-` / null; a later unmeasured
+  completion of a feature replaces its earlier peak.
+- **The suite no longer reads the transcript of the session running it**: `conftest.py` drops
+  `CLAUDE_CODE_SESSION_ID`.
+
+## [0.239.0] — One bash reader
+
+- **One parser reads every Bash command (fb-401f6430ec61, fb-386c186d88ee, fb-b298c5270e7a).** The
+  write check, `deny_commands`, the lease, the briefing recorder and the legacy `deny_bash` text
+  each had a partial scanner with its own idea of quoting, heredocs and nesting, and they
+  disagreed: quoted prose was refused and real code went unread. `prusik/bash_reader.py` makes one
+  forward pass and returns a tree; the scanners are gone from `gate.py` (`_quoted_text_mask`,
+  `_literal_text_mask`, `_backtick_bodies`, `_strip_heredocs` and the rest, 43 names in all, which a
+  test asserts absent). A command is parsed once per hook call. The reader imports `re` only, so
+  the hook's import budget does not move, and it raises only past 32 levels of nested code, which
+  the hook already turns into a refusal. Compound commands nest on an explicit stack, so
+  `"(" * 48000` costs nothing.
+- **Refusals added**, each code bash runs: a substitution inside `[[ ]]`, `(( ))` or `$(( ))`; a
+  command after an array prefix (`a=(1 2) git push`); the literal code of `bash -c`, `eval` and
+  `trap` for the write check, as it already was for `deny_commands`; a heredoc body when a shell
+  reads it through a compound (`{ bash; } <<EOF`, `while ...; do bash; done <<EOF`), through
+  `eval "$(cat <<EOF ...)"`, `sh < <(cat <<EOF ...)` or `source /dev/stdin <<EOF`, or when a shell
+  is anywhere later in the pipeline (`cat <<EOF | { cat; } | sh`); the literal words of a stage
+  piped into a shell (`echo 'rm a' | sh`); `time`, `!` and `coproc` no longer hide the command
+  after them. A `cd` in one stage of a pipeline or in a backgrounded command moves nothing after
+  it (so `cd worktrees/solo | git commit` is judged where it runs), and `cd -P`, `cd -L` and
+  `cd --` land in their directory.
+- **Refusals dropped**, each text bash does not run: quoted text after `$'`, a backtick or a
+  `${x:-"..."}` (`echo $'a; git push'`); text in a command that holds `eval`, `trap` or `| sh`
+  and is not itself code; keywords as arguments (`echo do git push`); `eval "cat <<EOF\ngit
+  push\nEOF"` and the same under `trap`; and the four pipe shapes the old scan read as code on
+  purpose, `cat <<EOF | sh.py`, `| bash-completion`, `|| sh` and `; echo x | sh`. A quoted `tee`,
+  `sed` or `perl` is still not a writer, and `tee`, `sed` and `perl` are still read at any word
+  that starts outside a quote (`sudo tee f`).
+- **A name split by quoting is still read, and so is a subscript.** The write check's cheap
+  pre-check looked for `rm`, `tee` and the rest in the raw text, so `r''m a`, `"rm" a`, `r\m a` and
+  `$'rm' a` named nothing. It now looks at the text with `'`, `"` and `\` deleted, which can only add
+  hits. (An ANSI-C escape that spells a name, `$'\x72m'`, stays out of reach.) A substitution in an
+  array subscript (`a[$(git push)]=1`) is read like any other word.
+- **Trap code is read from every directory it may run in.** The brief said code given to `trap`
+  runs in a directory the gate cannot name. The gate can name them: a trap runs at the end of the
+  script or subshell that set it, so its code is read once from each distinct directory in force
+  between the `trap` and that end. `cd worktrees/solo; trap 'git commit' EXIT; cd ../..` is judged
+  at both, and `cd worktrees/solo && trap 'git commit' EXIT` only in the worktree. This is more
+  precise than "the shared tree", and it still refuses what can reach it.
+- **Heredocs come from the same pass.** An operator opens a body only where the reader reads one,
+  at any point in the command; `echo "$(echo <<A)"` followed by `rm a` runs `rm a` in bash 3.2 (bash 5
+  takes it as the body) and the gate now reads it; a `)` in a comment closes no substitution; in an unquoted body a backslash-newline
+  joins lines before the delimiter is matched and before substitutions are found. Five hundred
+  heredocs in one command are judged in 6 ms (2.9 s before).
+- **Two over-reads, on purpose.** A function body is read where it is defined, called or not
+  (`f() { rm a; }`), since a call can come from anywhere; and `bash script.sh <<EOF` still reads the
+  body as code, since telling it from `bash <<EOF` means parsing each shell's flags. Syntax bash
+  rejects is read on: the text after an unterminated quote or substitution is also read as code,
+  and a header with no body (`for;`, `case x in`, `a=( &`) hides nothing after it. A `for` or
+  `select` with a `{ }` body is read like one with `do ... done`, and a backslash that ends the
+  text is dropped as bash 3.2 drops it (`rm a\`; bash 5 keeps it, so there it is an over-read). A sweep of every sequence of up to three of 82
+  grammar tokens around one `rm a` or `git push` (4.45 million commands, real bash as arbiter)
+  finds no command v0.238.8 reads, this release does not, and bash runs, beyond two shapes both
+  releases miss in general and v0.238.8 read only by accident: a command name that expands to nothing (`$(:) >! rm a`, fb-a0dd3c924838) and
+  `/usr/bin/time` after a redirect (`> o time >! rm a`, fb-9b48baaee117).
+- **`deny_bash` patterns see the same text, with one exception.** A heredoc body inside a backtick
+  span is read from its own string and so stays in the text those patterns match; it can only
+  over-match. The four pipe shapes above become data and are cut; a body on a compound or under a
+  code runner becomes code and stays.
+- **Field replay.** 81,142 unique Bash commands from local transcripts, judged by v0.238.8 and by
+  this release on `git push`, `git merge`, the lease and the write targets: no command raises, the
+  four judgments take 8.4 s against 46.0 s, no push, merge or lease verdict changes, and every
+  write-target difference is code in `bash -c` or `trap` now read, quoted text no longer read as a
+  redirect, or a `${v// /_}` no longer split at its space. 131 findings now carry a regression
+  test (127 before); the README count and the Action pin follow.
+- **Also: the Stop hook reminds once per state (fb-6e133097e7b1).** A stop in a phase with
+  unsatisfied exit artifacts was blocked every time, so a session waiting on a background reviewer
+  spent a full turn per stop only to say it was still waiting (six in one session). The reminder
+  now lands once for a given feature, phase, missing list and artifact contents, recorded in
+  `.sprint/stop-reported.json`; any change to those reminds again, and a satisfied phase clears
+  the record. Advancing the phase still refuses until the artifacts are satisfied.
+
 ## [0.238.8] — three small frictions: negative CSS utilities, the lease hint, fix-round status
 
 - **A leading hyphen is not a naming convention (fb-cba134e72aef).** The cross-builder CSS advisory

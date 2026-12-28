@@ -378,15 +378,15 @@ def test_v0100_fix3_substantive_hash_stable_across_reformatting():
 
 
 def test_v0100_fix3_modules_touched_excluded_from_hash():
-    """Fix 1 made Modules-touched derived/non-gating. A rewind that only
-    churns that block must NOT bust the verdict (else Tier 3 waste returns)."""
+    """Fix 1 made plan.md's Modules-touched derived/non-gating. A rewind that only
+    churns that block must NOT bust the plan verdict (else Tier 3 waste returns)."""
     tmp = _mktmp_project()
     try:
         a = tmp / "plan.md"
         a.write_text("## Goal\nX\n\n## Modules touched\n- api/a/\n")
-        h1 = schema.substantive_hash(a)
+        h1 = schema.substantive_hash(a, "plan")
         a.write_text("## Goal\nX\n\n## Modules touched\n- api/a/\n- api/b/\n- api/c/\n")
-        assert schema.substantive_hash(a) == h1, \
+        assert schema.substantive_hash(a, "plan") == h1, \
             "Modules-touched churn must not change the substantive hash"
     finally:
         shutil.rmtree(tmp)
@@ -948,8 +948,9 @@ def test_watchdog_flags_stale_heartbeat():
         assert rc == 1
         incidents = list((tmp / ".sprint" / "incidents").glob("*.json"))
         assert incidents, "expected at least one incident"
-        data = json.loads(incidents[0].read_text())
-        assert data["kind"] == "stale_heartbeat"
+        # the unmeasured budget files its own incident beside it; glob order is arbitrary
+        (data,) = [d for d in (json.loads(i.read_text()) for i in incidents)
+                   if d["kind"] == "stale_heartbeat"]
         assert data["teammate"] == "backend-builder"
     finally:
         shutil.rmtree(tmp)
@@ -1752,6 +1753,30 @@ def test_permissions_missing_zero_after_full_baseline():
         shutil.rmtree(tmp)
 
 
+def test_outward_entries_are_opt_in_not_required():
+    """moat-finding: fb-6569762978f2
+
+    A project that keeps git push / curl / docker
+    operator-gated must still pass the sprint-init baseline, and the shipped
+    template must not pre-approve them."""
+    outward = set(kit_permissions.OPT_IN_ALLOW)
+    assert "Bash(git push *)" in outward
+    assert not outward & set(kit_permissions.RECOMMENDED_ALLOW)
+    tmp = _mktmp_project()
+    try:
+        kit_init.run()
+        settings = tmp / ".claude" / "settings.json"
+        data = json.loads(settings.read_text())
+        allow = data["permissions"]["allow"]
+        assert not outward & set(allow), outward & set(allow)
+        # The baseline alone (no outward entry) leaves nothing missing.
+        data["permissions"]["allow"] = list(kit_permissions.RECOMMENDED_ALLOW)
+        settings.write_text(json.dumps(data))
+        assert kit_permissions.missing(tmp) == []
+    finally:
+        shutil.rmtree(tmp)
+
+
 def test_sprint_init_hard_blocks_on_missing_permissions_baseline():
     """v0.5.9: sprint-init must refuse to start when audit shows missing
     baseline entries — prevents the silent-Bash-denial class of bug from
@@ -2194,7 +2219,7 @@ def test_advance_from_reviewing_blocks_when_cache_present():
         # thus evidence-freshness unaffected; the consistency scan still
         # flags the cache dir itself).
         wt = tmp / "worktrees" / "solo"
-        (wt / ".ruff_cache").mkdir(parents=True)
+        (wt / ".cache").mkdir(parents=True)
         args = argparse.Namespace(
             phase="integrating", feature="feat", allow_rewind=False
         )

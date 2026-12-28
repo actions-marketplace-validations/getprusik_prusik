@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +60,26 @@ def auto_sync_if_skewed(root: Path, config: dict) -> bool:
           f"— auto-syncing so you don't run a sprint on stale agents:")
     run(force=False)
     return True
+
+
+def sync_pin(root: Path, config: dict) -> bool:
+    """The one sync-then-recheck rule for a command that moves the pin before it acts
+    (`gate sprint-start`, `update`): when the engine is AHEAD of the pin, auto-sync, then
+    re-check. True when the pin now matches (or there is none); otherwise print the
+    entrypoint's refusal and return False, so an opted-out or failed sync never acts on a
+    mismatched pin."""
+    from prusik import pin
+    verdict = pin.check(root)
+    if verdict.status in (pin.AHEAD, pin.AHEAD_OPTED_OUT):
+        try:
+            auto_sync_if_skewed(root, config)
+        except Exception as e:  # noqa: BLE001 — a failed sync is reported, then re-checked
+            print(f"[prusik] template auto-sync failed: {e}", file=sys.stderr)
+        verdict = pin.check(root)
+    if verdict.status in (pin.UNPINNED, pin.EQUAL):
+        return True
+    print(pin.refusal(verdict), file=sys.stderr)
+    return False
 
 
 def skew_banner(root: Path) -> str | None:
@@ -112,7 +133,8 @@ def _config_regressions(old: Any, new: Any, path: str = "") -> list[str]:
     return out
 
 
-def _user_content_loss(rel_path: str, old_text: str, new_text: str) -> str | None:
+def _user_content_loss(rel_path: str, old_text: str, new_text: str,
+                       allowed_drops: frozenset[str] = frozenset()) -> str | None:
     """v0.14.2 backstop invariant. Refuse to write a merge-eligible config
     if the new content would DROP a top-level key (or, for sprint-config, a
     phase) the user currently has. Independent of root cause — it would
@@ -121,7 +143,10 @@ def _user_content_loss(rel_path: str, old_text: str, new_text: str) -> str | Non
     rather than trusting it (prusik's own thesis applied to its own
     refresh: nothing advances on 'should be correct', only on evidence).
     Unparseable old → cannot certify no-loss → treated as loss (fail
-    closed; never write unverified). Returns a reason or None."""
+    closed; never write unverified). `allowed_drops` names sprint-config top-level keys
+    this refresh retired on purpose (refresh_merge.retire_top_level_defaults); only an
+    allowed key that is actually gone is exempt — every other drop still fails. Returns a
+    reason or None."""
     try:
         if rel_path == ".claude/settings.json":
             old = json.loads(old_text)
@@ -144,6 +169,9 @@ def _user_content_loss(rel_path: str, old_text: str, new_text: str) -> str | Non
             import yaml as _y
             old = _y.safe_load(old_text) or {}
             new = _y.safe_load(new_text) or {}
+            for k in allowed_drops:
+                if k not in new:
+                    old.pop(k, None)
             dropped = [k for k in old if k not in new]
             if dropped:
                 return f"top-level key(s) {dropped} present before, absent after"
@@ -212,6 +240,8 @@ def run(force: bool = False, no_auto_adopt: bool = False,
     merged: list[tuple[str, dict]] = []  # v0.5.8: (path, summary) for surgical merges
     merge_failed: list[tuple[str, str]] = []  # v0.14.0: hard fail-closed (path, reason)
     unretirable: list[str] = []  # fb-a1b7db140a5e: retired budgets a layout can't drop
+    custom_tokens: list[str] = []  # fb-1d6f8de5b8d3: operator token caps, now refused
+    no_longer_read: list[str] = []  # fb-14a0d4bf5863: customised retired blocks, kept
 
     # Walk every template file
     template_src_roots = [
@@ -370,6 +400,13 @@ def run(force: bool = False, no_auto_adopt: bool = False,
                     merged_text, summary["retired_budgets"], _unret = (
                         refresh_merge.retire_budget_defaults(merged_text))
                     unretirable.extend(_unret)
+                    # fb-14a0d4bf5863: drop shipped-default blocks the engine no longer reads.
+                    merged_text, summary["retired_top_level"], _kept = (
+                        refresh_merge.retire_top_level_defaults(merged_text))
+                    no_longer_read.extend(_kept)
+                    custom_tokens.extend(
+                        lb for lb in refresh_merge.leftover_budget_tokens(merged_text)
+                        if lb not in _unret)
                     ok_merge = True
                 except Exception as _e:  # unparseable / unrecognized shape
                     ok_merge = False
@@ -382,7 +419,8 @@ def run(force: bool = False, no_auto_adopt: bool = False,
                     new_manifest_entries.append(
                         {"path": dest_rel_str, "hash": manifest_hash})
                 elif (_cl := _user_content_loss(
-                        dest_rel_str, dest.read_text(), merged_text)):
+                        dest_rel_str, dest.read_text(), merged_text,
+                        allowed_drops=frozenset(summary["retired_top_level"]))):
                     # Backstop: merge is additive-by-construction; if a
                     # regression ever drops user content, fail closed.
                     merge_failed.append(
@@ -454,7 +492,9 @@ def run(force: bool = False, no_auto_adopt: bool = False,
             if top_adds:
                 bits.append(f"+top-level: {top_adds}")
             for rb in summary.get("retired_budgets") or []:
-                bits.append(f"-{rb} (retired default; tokens are now measured)")
+                bits.append(f"-{rb} (retired default; budgets are now USD)")
+            for rk in summary.get("retired_top_level") or []:
+                bits.append(f"-{rk} (retired; no longer read)")
             print(f"    ⊕ {path}  ({', '.join(bits) if bits else 'no-op'})")
         print("  (pass --no-merge-additions to skip surgical merge instead)")
     print(f"  unchanged:{len(unchanged)}")
@@ -462,8 +502,17 @@ def run(force: bool = False, no_auto_adopt: bool = False,
     # budget, so it must never pass silently.
     for rb in unretirable:
         print(f"  ! {rb} is a retired shipped default this file's layout can't remove "
-              f"safely — delete it by hand (budgets are now enforced against measured "
-              f"usage)")
+              f"safely — delete it by hand (budgets are now in USD)")
+    for rk in no_longer_read:
+        print(f"  ! {rk} is no longer read — delete it by hand")
+    for cb in custom_tokens:
+        owner, rest = cb.split(".", 1)
+        old = rest.split("=", 1)[0]
+        new = old.replace("tokens", "usd")
+        where = f"phase {owner}'s {new}" if owner != "drive" else f"drive.{new}"
+        print(f"  ! {cb} is a token cap you set; budgets are now USD and drive refuses "
+              f"{old}. Replace it with {where} (a dollar amount; nothing is converted for "
+              f"you, a token count has no single price)")
     if skipped_modified:
         print(f"  skipped:  {len(skipped_modified)} (user-modified; pass --force to overwrite)")
         for p in skipped_modified:

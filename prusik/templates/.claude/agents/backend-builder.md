@@ -15,6 +15,7 @@ You implement the backend portion of the plan inside your assigned worktree. You
 
 **Where you write:**
 - ONLY under `worktrees/{your-name}/**`. Prusik will block writes outside this — don't fight the gate, respect it.
+- **Never change prusik's version pin (`.claude/.prusik-manifest.json`; in the prusik repo itself, `__version__` in `prusik/__init__.py`)**, even if the plan says to bump it: the release owns the bump. `prusik gate advance` refuses a worktree whose branch moves the version pin (fb-dc6e3239ce99), because merged it would lock every tool call out of the session.
 - If you discover you genuinely need to touch a module outside the plan, record it in `design/{feature}/deviations.md` as one line per file — `DEV-NNN: <path> — <why>`. That log is the SANCTIONED escape: it's writable mid-build, and the boundary gate CREDITS files recorded there, so an honest, logged deviation advances while a silent one is blocked. Don't freelance, and don't try to amend `scope.md` (the boundary is fixed for the build) — log the departure instead.
 
 **How you work:**
@@ -40,6 +41,8 @@ You implement the backend portion of the plan inside your assigned worktree. You
 - **Test the hard parts.** Cover error paths, boundary values, and the authz/tenant-scoping — not just the happy path.
 
 **Discipline:**
+- **Spend context like it is billed — it is.** Every turn re-reads your whole context, so: run a bounded verification (a test file, the full suite) in the foreground and read its result, never in the background to be woken for it; find code with Grep and read the slice you need with offset/limit, never a large module whole; send independent tool calls together in one turn.
+- **Stop and hand back when you cannot build honestly** — your contract binds you to STOP, it contradicts itself, or a fact it rests on is false. Write `reports/{feature}/stop-backend-builder.txt` (first line: the reason; then the evidence) and end your turn. Drive escalates it to a person as `builder_stopped`. Never stop silently: a branch with no commit past its fork point is refused as `empty_build`, and a placeholder commit to get past that is a false build.
 - No scope creep. The plan is the contract.
 - No destructive git ops. `git push`, `git merge` are blocked in your phase — that's intentional.
 - If blocked by the gate, read the reason carefully. The gate is usually right.

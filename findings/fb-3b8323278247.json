@@ -1,0 +1,22 @@
+{
+  "id": "fb-3b8323278247",
+  "created_at": "2026-11-16T17:49:17.662861+00:00",
+  "kind": "friction",
+  "severity": null,
+  "title": "the pre-tool gate refuses every revert of a path the phase may not write (git checkout --, git restore, rm, git stash push), so the observed-writes remedy can only be carried out by the operator",
+  "detail": "Found building observed-writes (0.247.0). In building, gate._pre_tool_decision denies 'git checkout -- README.md', 'git restore README.md', 'git stash push -- README.md' (as writes to **) and 'rm new.txt'. The observed-writes per-call report and the advance refusal tell the agent to revert or move aside, which the gate itself refuses in that phase. Shipped wording now says the operator runs them outside the session. A sanctioned in-phase revert-to-baseline path, for paths whose baseline content is known, would make the honest path the easy one. Out of scope for observed-writes (pre-tool reader unchanged).",
+  "feature": "observed-writes",
+  "content_hash": "3b8323278247",
+  "repro": "",
+  "duplicate_of": null,
+  "thread": [
+    {
+      "at": "2026-11-19T03:01:10.567248+00:00",
+      "role": "prusik-author",
+      "body": "Not live on main: observed-writes was abandoned 2026-11-16 (sprint_abandoned), and nothing on main prints a remedy the gate refuses. Folded into briefs/observed-writes.md as a success criterion for the redo: a gate-allowed 'prusik gate revert-observed' restores only flagged paths to their phase-entry baseline, with dirty-at-entry content stored via git hash-object -w. Closes on that sprint's proof."
+    }
+  ],
+  "resolution": null,
+  "verify_history": [],
+  "status": "acknowledged"
+}

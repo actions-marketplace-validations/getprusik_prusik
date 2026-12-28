@@ -77,30 +77,44 @@ def parse_sections(text: str) -> dict[str, str]:
     return sections
 
 
-# v0.10.0 (Fix 3, design-passes/v0.10.0-derive-and-delta-regate.md):
-# sections that are non-gating / derived / volatile and MUST be excluded
-# from the substantive hash so a rewind that only touches them does not
-# bust a still-valid critic verdict. `## Modules touched` is derived as of
-# Fix 1 — it is no longer something a critic judges, so hashing it would
-# re-trigger the exact 13-scope-critic-rerun waste this fix eliminates.
-_NON_SUBSTANTIVE_SECTIONS: tuple[str, ...] = (
-    "## Modules touched",
-)
+# v0.10.0 (Fix 3, design-passes/v0.10.0-derive-and-delta-regate.md): a critic
+# verdict binds to the hash of what the critic JUDGES, so a rewind that only
+# touches an unjudged section does not bust a still-valid verdict. Which sections
+# a critic does not judge is declared ONCE, per artifact kind, in that kind's
+# schema (`critic_judged: false` on the field), and the critic spec states the
+# same exclusion. plan.md's `## Modules touched` is derived (Fix 1), so
+# plan-critic does not judge it; scope.md's IS the declared boundary scope-critic
+# judges, so it is hashed (fb-809e62a470ec: excluding it everywhere let an
+# APPROVED scope survive any rewrite of its module list).
+def unjudged_sections(kind: str | None) -> frozenset[str]:
+    """Section headings of artifact `kind` that its critic does not judge.
+
+    `kind` None (an artifact with no schema, e.g. a folded-in CLAUDE.md) excludes
+    nothing: an undeclared exclusion would let a verdict outlive a real change.
+    """
+    if kind is None:
+        return frozenset()
+    sch = load_schema(kind)
+    return frozenset(
+        spec["section"]
+        for group in ("required_fields", "optional_fields")
+        for spec in (sch.get(group) or {}).values()
+        if spec.get("critic_judged") is False)
 
 
-def substantive_hash(path: Path, extra_exclude: tuple[str, ...] = ()) -> str:
+def substantive_hash(path: Path, kind: str | None = None) -> str:
     """Deterministic 16-hex hash of an artifact's *substantive* sections.
 
     Content-addresses what a critic actually judges: section bodies with
     whitespace canonicalized (so trivial reformatting across a rewind does
-    not bust a valid verdict) and non-gating/derived sections excluded.
-    Stable: sections are sorted, whitespace collapsed. A change here means
-    a *substantive* change — exactly when a re-gate is warranted; no change
-    means the prior verdict carries forward (Tier 3 cure).
+    not bust a valid verdict) and the sections `kind`'s critic does not judge
+    excluded (`unjudged_sections`). Stable: sections are sorted, whitespace
+    collapsed. A change here means a *substantive* change, exactly when a
+    re-gate is warranted; no change means the prior verdict carries forward.
     """
     text = Path(path).read_text()
     sections = parse_sections(text)
-    excluded = set(_NON_SUBSTANTIVE_SECTIONS) | set(extra_exclude)
+    excluded = unjudged_sections(kind)
     parts: list[str] = []
     for name in sorted(sections):
         if name in excluded:
@@ -765,6 +779,20 @@ def _behavior_run_unscoped(vc: str,
     return not _verify_excludes_markers(vc, markers)
 
 
+TIMEOUT_SEC_MAX = 7200
+
+
+def timeout_sec_error(value: object) -> str | None:
+    """Why `value` is not a valid criterion `timeout_sec`, or None. The one rule the schema
+    validator and the runners' timeout resolver share: an int from 1 to 7200, bool and
+    numeric strings rejected (fb-32d2fbb70859)."""
+    if isinstance(value, bool) or not isinstance(value, int) \
+            or not 1 <= value <= TIMEOUT_SEC_MAX:
+        return (f"timeout_sec must be an int from 1 to {TIMEOUT_SEC_MAX} (seconds); "
+                f"got {value!r}")
+    return None
+
+
 def validate_criteria_file(path, project_root: Path | None = None,
                            defer_markers: tuple[str, ...] = DEFAULT_DEFER_MARKERS
                            ) -> tuple[bool, list[str]]:
@@ -779,10 +807,17 @@ def validate_criteria_file(path, project_root: Path | None = None,
             expected_exit: <int 0-255, default 0>
             kind: tests|lint|types           # optional — arms execution-evidence
             min_executed: <int ≥ 1, default 1>  # optional — min real work required
+            junit: <glob>                    # optional (kind: tests only) — read executed/
+                                             #   failed/skipped from JUnit XML reports the
+                                             #   verify wrote; glob is root-relative
             prove_red: true                  # optional — require a captured RED baseline
                                              #   (acceptance-TDD: the verify must FAIL
                                              #   without the change, proving it's
                                              #   load-bearing, not vacuous-green)
+            timeout_sec: <int 1-7200, default 300>  # optional — how long the verify may
+                                             #   run; past it the run is stopped and
+                                             #   recorded timed_out (an instrument
+                                             #   limit, not a red run)
 
     Rules (errors, not warnings):
         - schema_version must be exactly "1.0"
@@ -795,6 +830,7 @@ def validate_criteria_file(path, project_root: Path | None = None,
           bare token that looks like a project script path (has a dir part or a
           .sh/.py/… suffix) is required to exist at lint time, to catch typos.
         - expected_exit if present must be int in [0, 255]
+        - timeout_sec if present must be an int in [1, 7200] (a bool is not an int here)
     """
     p = Path(path)
     if not p.exists():
@@ -902,6 +938,21 @@ def validate_criteria_file(path, project_root: Path | None = None,
         if min_exec is not None and (not isinstance(min_exec, int) or min_exec < 1):
             errors.append(f"{prefix} (id={cid!r}): min_executed must be an int ≥ 1; "
                           f"got {min_exec!r}")
+        ju = entry.get("junit")
+        if ju is not None:
+            if kind != "tests":
+                errors.append(f"{prefix} (id={cid!r}): junit requires an explicit "
+                              f"`kind: tests`")
+            if not isinstance(ju, str) or not ju.strip():
+                errors.append(f"{prefix} (id={cid!r}): junit must be a non-empty "
+                              f"glob string; got {ju!r}")
+            elif Path(ju).is_absolute():
+                errors.append(f"{prefix} (id={cid!r}): junit must be relative to "
+                              f"the project root, not absolute; got {ju!r}")
+        if "timeout_sec" in entry:
+            why = timeout_sec_error(entry.get("timeout_sec"))
+            if why:
+                errors.append(f"{prefix} (id={cid!r}): {why}")
         pr = entry.get("prove_red")
         if pr is not None and not isinstance(pr, bool):
             errors.append(f"{prefix} (id={cid!r}): prove_red must be a boolean; "

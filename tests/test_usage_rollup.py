@@ -304,6 +304,7 @@ def _key_read(key: str) -> re.Pattern:
 
 
 _ON_THE_ROLLUP = re.compile(r"\brollup\([^()]*\)\s*$")
+_ROLLUP_BINDING = re.compile(r"^\s*(\w+)\s*=\s*(?:\w+\.)?rollup\(", re.M)
 
 
 def _reads_a_snapshot(text: str) -> bool:
@@ -312,10 +313,14 @@ def _reads_a_snapshot(text: str) -> bool:
 
     The one by_phase read that is NOT a snapshot read is a read of the rollup's own result,
     `usage.rollup(records)["by_phase"]` — the consumer form the plan prescribes for effort —
-    so a key read applied directly to a `rollup(...)` call is exempt from (a)."""
+    so a key read applied directly to a `rollup(...)` call, or to a name the same file binds
+    to one (`rolled = usage.rollup(records)`), is exempt from (a)."""
+    bound = _ROLLUP_BINDING.findall(text)
+    on_a_binding = (re.compile(rf"\b(?:{'|'.join(map(re.escape, bound))})\s*$")
+                    if bound else None)
     for m in _key_read("by_phase").finditer(text):
         prefix = text[text.rfind("\n", 0, m.start()) + 1:m.start()]
-        if not _ON_THE_ROLLUP.search(prefix):
+        if not (_ON_THE_ROLLUP.search(prefix) or (on_a_binding and on_a_binding.search(prefix))):
             return True
     return bool(_key_read("actual").search(text) and _key_read("usage").search(text))
 
@@ -327,6 +332,9 @@ def test_snapshot_read_matcher_catches_the_two_step_form_and_spares_writers():
     subscript = "n = rec['by_" "phase']['building']\n"
     assert _reads_a_snapshot(two_step) and _reads_a_snapshot(chained)
     assert _reads_a_snapshot(subscript)
+    bound = "rolled = usage.rollup(records)\nphase_tokens = rolled[\"by_" "phase\"]\n"
+    unbound = "phase_tokens = rolled[\"by_" "phase\"]\n"
+    assert not _reads_a_snapshot(bound) and _reads_a_snapshot(unbound)
     writer = "act" "ual[\"us" "age\"] = u.breakdown()\nok = r.get(\"act" "ual\")\n"
     literal = "snap = {\"by_" "phase\": phases, \"by_role\": roles}\n"
     compare = "if snap[\"by_" "phase\"] == other: pass\n"
@@ -693,11 +701,12 @@ def test_sprint_started_closes_the_latest_briefing_into_a_span():
          "from_phase": "scoping", "to_phase": "triage"},
     ]
     assert _briefing_spans(recs) == [{"feature": "b", "phase": "briefing", "start": _t("09:00"),
-                                      "end": _t("10:00"), "seconds": 3600.0, "via": "start"}]
+                                      "end": _t("10:00"), "seconds": 3600.0, "via": "start",
+                                      "attempt": 0}]
     assert effort.phase_windows(recs, "b") == [
-        {"phase": "briefing", "start": _t("09:00"), "end": _t("10:00")},
-        {"phase": "scoping", "start": _t("10:00"), "end": _t("10:30")},
-        {"phase": "triage", "start": _t("10:30"), "end": None}]
+        {"phase": "briefing", "start": _t("09:00"), "end": _t("10:00"), "attempt": 0},
+        {"phase": "scoping", "start": _t("10:00"), "end": _t("10:30"), "attempt": 0},
+        {"phase": "triage", "start": _t("10:30"), "end": None, "attempt": 0}]
 
 
 def test_a_briefing_is_clipped_to_a_sprint_that_completed_after_it_started():
@@ -734,7 +743,7 @@ def test_a_clip_down_to_nothing_yields_no_span():
     ]
     assert _briefing_spans(recs, "b") == []
     assert effort.phase_windows(recs, "b") == [
-        {"phase": "scoping", "start": _t("10:00"), "end": None}]
+        {"phase": "scoping", "start": _t("10:00"), "end": None, "attempt": 0}]
 
 
 def test_another_features_still_open_span_does_not_clip():

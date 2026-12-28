@@ -8,6 +8,7 @@ stdout JSON / exit code to match the Claude Code hook contract.
 from __future__ import annotations
 
 import _signal  # type: ignore[import-not-found]  # no stub; `signal` is over the hook budget
+import functools
 import hashlib
 import json
 import os
@@ -19,7 +20,9 @@ from pathlib import Path
 # Only what the per-tool-call hooks run (platform plan P0). schema / consistency /
 # discovery are imported inside the functions that use them — re-adding them here costs
 # every adopter ~12ms per tool call (pinned: tests/test_hook_hot_path.py).
-from prusik import gate_class, ledger, phases
+from prusik import bash_reader, gate_class, ledger, phases
+from prusik.bash_reader import LITERAL_DOLLAR as _LITERAL_DOLLAR
+from prusik.bash_reader import QUOTED_DOLLAR as _QUOTED_DOLLAR
 
 
 def _read_stdin_json() -> dict:
@@ -61,7 +64,11 @@ def pre_tool(args=None) -> int:
         reason = _decide_in_time(event)
     except (Exception, _GateDeadline) as exc:  # noqa: BLE001
         reason = _gate_fault(event, exc)
-    return adapter.deny(reason) if reason is not None else 0
+    if reason is not None:
+        return adapter.deny(reason)
+    if event.command is not None:
+        _observed_pre(event)       # outside the decision deadline; never raises
+    return 0
 
 
 class _GateDeadline(BaseException):
@@ -88,12 +95,18 @@ def _decide_in_time(event) -> str | None:
         _signal.signal(_signal.SIGALRM, previous)
 
 
+def _session_field(event) -> dict:
+    """The hook's session for a gate_blocked record; no key at all when there is none."""
+    session = getattr(event, "session", None)
+    return {"session": session} if session else {}
+
+
 def _gate_fault(event, exc: BaseException) -> str:
     """The deny for a call the gate could not judge. The record is best effort: a ledger that
     can't be written may be the fault, and the deny must not depend on it."""
     fault = f"{type(exc).__name__}: {exc}"[:200]
     try:
-        ledger.append("gate_blocked", tool=event.tool, command=event.command,
+        ledger.append("gate_blocked", **_session_field(event), tool=event.tool, command=event.command,
                       gate_class=gate_class.GATE_FAULT, reason=f"gate fault: {fault}")
     except Exception:  # noqa: BLE001
         pass
@@ -126,15 +139,18 @@ def _pre_tool_decision(event) -> str | None:
             root, event.session,
             feature=state0.get("feature"), phase=state0.get("phase"))
         if not ok:
-            ledger.append("gate_blocked", tool=event.tool,
+            ledger.append("gate_blocked", **_session_field(event), tool=event.tool,
                           target=(event.file_targets[0] if event.file_targets else None),
                           command=event.command, phase=state0.get("phase"),
                           feature=state0.get("feature"),
                           gate_class=gate_class.WRITER_LEASE,
-                          reason="shared-tree writer lease held by another session",
+                          reason=("shared-tree writer lease held by drive"
+                                  if (prior or {}).get("handed_off_from")
+                                  or (prior or {}).get("driver")
+                                  else "shared-tree writer lease held by another session"),
                           holder=(prior or {}).get("session"))
             return main_writer.deny_message(prior or {}, event.command or "")
-        if action in ("acquired", "stolen_stale"):
+        if action in ("acquired", "stolen_stale", "stolen_dead"):
             ledger.append(f"writer_lease_{action}", session=event.session,
                           prior_holder=(prior or {}).get("session"))
 
@@ -269,7 +285,7 @@ def _record_briefing_for_event(event, active_feature: str | None) -> None:
     # other Bash call skips the redirect scan entirely.
     if command and "briefs" in command:
         try:
-            targets += _event_write_targets(event, _strip_heredocs(command))
+            targets += _event_write_targets(event, command)
         except Exception as exc:  # noqa: BLE001
             briefing_failed("bash_redirect", exc)
     if targets:
@@ -298,6 +314,9 @@ _MUTATING_GIT = frozenset((
     "rm", "mv",
 ))
 _GIT = frozenset(("git",))
+# The mutating git subcommands that can rewrite files in the work tree they run in (fb-1303f39d14a6).
+# `commit` and `push` change refs, not files; `pull` merges into the tree.
+_GIT_TREE_WRITERS = (_MUTATING_GIT - {"commit", "push"}) | {"pull"}
 # Git's global flags that take a value: those that say where it runs, then the rest.
 _GIT_DIR_FLAGS = frozenset(("-C", "--git-dir", "--work-tree"))
 _GIT_VALUE_FLAGS = frozenset(("-c", "--namespace", "--config-env", "--attr-source",
@@ -330,11 +349,10 @@ def _mutates_shared_tree(event) -> bool:
         if not _under_worktrees(target):
             return True
     if event.command:
-        executable = _strip_heredocs(event.command)
-        for target in _event_write_targets(event, executable):
+        for target in _event_write_targets(event, event.command):
             if not _under_worktrees(target):
                 return True
-        if _shared_tree_git_mutation(executable, _shell_start(event.cwd)):
+        if _shared_tree_git_mutation(event.command, _shell_start(event.cwd)):
             return True
     return False
 
@@ -360,7 +378,7 @@ def _gate_decision(event, config: dict, phase: str, feature) -> str | None:
             # blocks as true catches when the feature later advances (derived from the
             # ledger, not here).
             rel = _worktree_redirect_rel(target, config, phase, feature)
-            ledger.append("gate_blocked", tool=event.tool, target=target,
+            ledger.append("gate_blocked", **_session_field(event), tool=event.tool, target=target,
                           phase=phase, feature=feature,
                           gate_class=gate_class.WRITABLE_SCOPE, reason=reason,
                           redirect_rel=rel)
@@ -369,16 +387,15 @@ def _gate_decision(event, config: dict, phase: str, feature) -> str | None:
 
     if event.command is not None:
         cmd = event.command
-        executable = _strip_heredocs(cmd)
         phase_spec = phases.get_phase_spec(config, phase) or {}
 
         # v0.3.8: Bash also writes files, and was bypassing the writable-path
         # check entirely (that check only covered Write/Edit/NotebookEdit).
         # Scan the command's write targets and apply is_path_writable to each.
-        for target in _event_write_targets(event, executable):
+        for target in _event_write_targets(event, cmd):
             ok, reason = phases.is_path_writable(target, config, phase, feature)
             if not ok:
-                ledger.append("gate_blocked", tool=event.tool, command=cmd,
+                ledger.append("gate_blocked", **_session_field(event), tool=event.tool, command=cmd,
                               phase=phase, feature=feature,
                               gate_class=gate_class.WRITABLE_SCOPE,
                               reason=f"bash redirect to unwriteable path: {target} ({reason})")
@@ -388,8 +405,8 @@ def _gate_decision(event, config: dict, phase: str, feature) -> str | None:
         # Preferred: deny_commands — token-based match. Immune to prose
         # inside heredocs or strings because we check command-position only.
         for denied in phase_spec.get("deny_commands", []):
-            if _command_denied(executable, denied):
-                ledger.append("gate_blocked", tool=event.tool, command=cmd,
+            if _command_denied(cmd, denied):
+                ledger.append("gate_blocked", **_session_field(event), tool=event.tool, command=cmd,
                               phase=phase, feature=feature,
                               gate_class=gate_class.DENY_COMMAND,
                               reason=f"deny command: {denied}")
@@ -398,8 +415,8 @@ def _gate_decision(event, config: dict, phase: str, feature) -> str | None:
         # Legacy: deny_bash — raw regex. Kept for back-compat with configs
         # authored before v0.3.5.
         for pattern in phase_spec.get("deny_bash", []):
-            if re.search(pattern, executable):
-                ledger.append("gate_blocked", tool=event.tool, command=cmd,
+            if re.search(pattern, _deny_bash_text(cmd)):
+                ledger.append("gate_blocked", **_session_field(event), tool=event.tool, command=cmd,
                               phase=phase, feature=feature,
                               gate_class=gate_class.DENY_COMMAND,
                               reason=f"deny pattern: {pattern}")
@@ -515,34 +532,30 @@ def _worktree_redirect_hint(target: str, config: dict, phase: str,
 
 # Under the host's 15s hook timeout, with room to write the deny.
 _GATE_DEADLINE_SECONDS = 12.0
-# Every operator bash opens a file for writing with, written as bash reads it: no separator
-# is needed before one (`cat> f`). The target is read by `_shell_word`, never by this regex.
-# `>&` with a digit or `-` after it duplicates a descriptor and writes no file.
-_REDIRECT_RE = re.compile(r"&>>?|[0-9]*(?:>>|>\||>&(?![0-9-])|>|<>)")
-# Any redirect that can precede a command word. A descriptor copy takes no word of its own.
-_PREFIX_REDIRECT_RE = re.compile(
-    rf"(?P<copy>[0-9]*[<>]&(?:[0-9]+-?|-)(?=[ \t\\\n;&|]|$))|\{{\w+\}}(?:>>|>|<)"
-    rf"|{_REDIRECT_RE.pattern}|[0-9]*(?:<<<|<<-?|<&|<)")
-_WRITER_RE = re.compile(r"(?<![\w.-])(tee|sed|perl)(?=[ \t\\])")
-# Unlike tee or sed, these words are routine arguments (`git rm`, `pip install`), so each must
-# stand at command position, optionally under a path (`/bin/rm`). The lookbehind holds every
-# character of that path, so a run of them has one start and the scan stays linear.
+# The operators bash opens a file for writing with. `>&` with a digit or `-` after it duplicates a
+# descriptor and writes no file, and the reader gives it no target.
+_WRITE_OPS = frozenset((">", ">>", ">|", "&>", "&>>", ">&", "<>"))
+# `tee`, `sed` and `perl` are read at any word of a command that starts outside a quote (`sudo tee
+# f`). Unlike them, the file verbs are routine arguments (`git rm`, `pip install`), so each is read
+# at the command word only.
+_WRITERS = frozenset(("tee", "sed", "perl"))
+_FILE_VERBS = frozenset(("cp", "mv", "rm", "truncate", "dd", "touch", "install"))
+# Only `_may_write` uses this: a text with none of these needs no parse for the write check.
 _FILE_VERB_RE = re.compile(
-    r"(?<![\w./~-])(?:[\w./~-]*/)?(cp|mv|rm|truncate|dd|touch|install)(?=[ \t\\])")
+    r"(?<![\w./~-])(?:[\w./~-]*/)?(cp|mv|rm|truncate|dd|touch|install|patch)(?=[ \t\\])")
+# Only `_may_write` uses these too: `git`, then, anywhere after its first use, a subcommand that can
+# write the work tree. Two linear searches, never one pattern spanning both. A false hit only
+# costs a parse.
+_GIT_WORD_RE = re.compile(r"(?<![\w.-])git\b")
+_GIT_TREE_WRITE_RE = re.compile(
+    r"(?<![\w-])(?:reset|rebase|merge|checkout|switch|restore|stash|clean|cherry-pick|revert|am"
+    r"|apply|pull)(?![\w-])")
 _MAX_SUBSCRIPT = 256          # bounds a scan that otherwise runs to the end of the line
-_ENV_WORD_RE = re.compile(rf"[A-Za-z_]\w*(?:\[[^\]\n]{{0,{_MAX_SUBSCRIPT}}}\])?\+?=")
-_STATEMENT_START_RE = re.compile(
-    r"[;&|({]|(?<!\\)\n|(?<![\w-])(?:if|elif|else|while|until|then|do|!)(?=[ \t]|\\\n)")
-_CASE_TOKEN_RE = re.compile(r"(?<![\w.-])(?:case|esac|in)(?![\w.-])|;;&?|;&|[()]")
-_ASSIGNMENT_RE = re.compile(
-    r"(?<![\w$.=/-])(?:(?:export|readonly|local|declare|typeset)[ \t]+)?([A-Za-z_]\w*)(\+?)=")
 _REBINDER_RE = re.compile(
     r"(?<![\w.-])(?:(?:for|select)[ \t]+(\w+)|(?:read|unset|mapfile|readarray|getopts|printf)"
     r"[ \t]([^;&|\n]*))")
-# `_shell_word` writes each `$` as one of these, so the quoting that decides what it means
-# survives the quotes coming off. `_expand` turns both back into `$`.
-_LITERAL_DOLLAR = "\x00"       # `'$S'` or `\$S`: no expansion at all
-_QUOTED_DOLLAR = "\x01"        # `"$S"`: expands to one word
+# The reader writes each `$` as one of these, so the quoting that decides what it means survives
+# the quotes coming off. `_expand` turns both back into `$`.
 _VARIABLE_RE = re.compile(rf"([${_QUOTED_DOLLAR}])(?:\{{(\w+)\}}|(\w+))")
 _SPLITS_RE = re.compile(r"[\s*?\[]")
 # Text that can rebind a name where this reading can't see it, as the run of `S=` forms below
@@ -556,22 +569,9 @@ _OPAQUE_CODE_RE = re.compile(
 _MUTATION_RE = re.compile(
     rf"(?<!\w)([A-Za-z_]\w*)(?:\[[^\]\n]{{0,{_MAX_SUBSCRIPT}}}\])?[ \t]*(?:[-+*/%:]?=|\+\+|--)"
     rf"|(?<!\w)([A-Za-z_]\w*)(?=\[[^\]\n]{{{_MAX_SUBSCRIPT + 1}}})")
-_CWD_RE = re.compile(r"[()]|\b(?:cd|pushd|popd)(?:[ \t]+|(?=[;&|)\n]|$))")
-_COMMAND_STARTERS = frozenset(";&|({\n")
-_ESCAPABLE_OPERATORS = frozenset("<>;&|(){")
-_KEYWORD_BEFORE_RE = re.compile(r"(?<![\w-])(?:if|elif|else|while|until|then|do|!)$")
-_EXTGLOB_OPENERS = frozenset("?*+@!$")
-_PIPED_SHELL_RE = re.compile(r"\|\s*(?:xargs\b[^|;&\n]*)?(?:[^\s|;&]*/)?(?:ba|z|k|da)?sh\b")
-_REEXEC_RE = re.compile(rf"(?<![\w:.-])(?:eval|trap)\b|{_PIPED_SHELL_RE.pattern}")
-_ARITHMETIC_RE = re.compile(r"\$?\(\([^;&|()]*\)\)")
-_TEST_RE = re.compile(r"\[\[[^\n]*?\]\]")
-_PARAMETER_RE = re.compile(r"""\$\{[^{}'"`$]*\}""")
-_UNESCAPED_BACKTICK_RE = re.compile(r"(?<!\\)`")
-_INNER_QUOTE_RE = re.compile(r"""(?<!\\)['"`]""")
 _SKIP_TARGETS = {"/dev/null", "/dev/stderr", "/dev/stdout",
                  "/dev/tty", "/dev/zero"}
 _WRITE_HINTS = (">", "tee", "sed", "perl")
-_WORD_END = frozenset(" \t\n;&|<>()")
 # The flags that take a script, and the other flags that take a value, per in-place editor.
 _INPLACE_FLAGS = {"sed": ("ef", ""), "perl": ("eE", "IMmF")}
 # The short and long flags that take a value, per file verb, across BSD and GNU. `-t` is GNU's
@@ -585,7 +585,15 @@ _VERB_VALUE_LONG = frozenset(("--date", "--group", "--mode", "--owner", "--refer
 # Commands whose argument is shell code, so what they run is read as well.
 _SHELLS = frozenset(("bash", "sh", "zsh", "ksh", "dash"))
 _CODE_RUNNERS = _SHELLS | {"eval", "trap"}
-_MAX_CODE_DEPTH = 32
+_SOURCERS = frozenset(("source", "."))
+_MAX_CODE_DEPTH = bash_reader.MAX_DEPTH
+# The override `_code_of` gives code that runs later, which the walk reads from each directory in
+# force until its scope ends.
+_DEFERRED = "deferred"
+_DIRECTORY_VERBS = frozenset(("cd", "pushd", "popd"))
+_CD_FLAGS = frozenset(("-L", "-P", "-e", "-@"))
+_DECLARERS = frozenset(("export", "readonly", "local", "declare", "typeset"))
+_DECLARED_RE = re.compile(r"([A-Za-z_]\w*)(\+?)=")
 # Targets only the running shell can name. `$` marks them as unresolved.
 _FROM_STDIN = "$(stdin)"
 _FROM_FIND = "$({})"
@@ -612,66 +620,564 @@ def _event_write_targets(event, executable: str) -> list[str]:
     return _bash_write_targets(executable, _shell_start(getattr(event, "cwd", None)))
 
 
+_UNQUOTE = str.maketrans("", "", "'\"\\")
+
+
 def _may_write(cmd: str) -> bool:
-    return any(hint in cmd for hint in _WRITE_HINTS) or _FILE_VERB_RE.search(cmd) is not None
+    """False if the text names no writer at all, so it costs no parse. A sound over-approximation
+    on the raw text: it looks for the writer hints and file verbs with backslash-newlines removed
+    and the quoting characters `'`, `"` and `\\` deleted, so a name split by quoting (`r''m a`,
+    `"rm" a`, `r\\m a`, `$'rm' a`) still reaches the parse. Deleting characters can only add hits,
+    never lose one. An ANSI-C escape that spells a name (`$'\\x72m'`) is out of reach and stays
+    unread."""
+    text = cmd.replace("\\\n", "").translate(_UNQUOTE)
+    return (any(hint in text for hint in _WRITE_HINTS) or _FILE_VERB_RE.search(text) is not None
+            or _git_tree_write_hint(text))
+
+
+def _git_tree_write_hint(text: str) -> bool:
+    git = _GIT_WORD_RE.search(text) if "git" in text else None
+    return git is not None and _GIT_TREE_WRITE_RE.search(text, git.end()) is not None
+
+
+@functools.lru_cache(maxsize=16)
+def _parsed(cmd: str) -> bash_reader.Script:
+    """The tree of `cmd`, parsed once however many checks read it. It is never mutated."""
+    return bash_reader.parse(cmd)
+
+
+def _stage_scripts(stage) -> list[bash_reader.Script]:
+    """The code nested in a stage's own words, assignments and redirects, in order: substitutions,
+    process substitutions, and the code in a heredoc body (an unclosed one is read as code)."""
+    scripts: list[bash_reader.Script] = []
+    for assignment in getattr(stage, "assignments", ()):
+        scripts += assignment.value.scripts
+    for word in stage.words:
+        scripts += word.scripts
+    for redirect in stage.redirects:
+        if redirect.target is not None:
+            scripts += redirect.target.scripts
+        if redirect.heredoc is not None:
+            scripts += redirect.heredoc.scripts
+    return scripts
+
+
+def _stage_name(stage, bindings: dict[str, tuple[int, str]]) -> str:
+    """The command a simple stage runs: its first word expanded, on any path."""
+    return os.path.basename(_expand(stage.words[0].text, stage.pos, bindings)) if stage.words else ""
+
+
+class _Wrapper:
+    """How a wrapper's words read before the command it runs: the flags that take the next word
+    (short as one letter, long as `--name`), the flags that stand alone, whether `NAME=value`
+    words set the command's environment, and how many operands precede the command."""
+    __slots__ = ("short_value", "short_lone", "long_value", "long_lone", "assigns", "operands")
+
+    def __init__(self, short_value: str = "", short_lone: str = "",
+                 long_value: frozenset[str] = frozenset(), long_lone: frozenset[str] = frozenset(),
+                 assigns: bool = False, operands: int = 0) -> None:
+        self.short_value, self.short_lone = short_value, short_lone
+        self.long_value, self.long_lone = long_value, long_lone
+        self.assigns, self.operands = assigns, operands
+
+
+_WRAPPERS: dict[str, _Wrapper] = {
+    "command": _Wrapper(short_lone="p"),
+    "builtin": _Wrapper(),
+    "exec": _Wrapper(short_value="a", short_lone="cl"),
+    "nohup": _Wrapper(),
+    "time": _Wrapper(short_value="of", short_lone="pav",
+                     long_value=frozenset(("--output", "--format")),
+                     long_lone=frozenset(("--append", "--verbose", "--portability"))),
+    "env": _Wrapper(short_value="uCS", short_lone="i0v", assigns=True,
+                    long_value=frozenset(("--unset", "--chdir", "--split-string")),
+                    long_lone=frozenset(("--ignore-environment", "--null", "--debug"))),
+    "sudo": _Wrapper(short_value="ugpCDrtUTR", short_lone="AbEeHiKklnPSsVv", assigns=True,
+                     long_value=frozenset(("--user", "--group", "--host", "--prompt",
+                                           "--close-from", "--chdir", "--role", "--type",
+                                           "--other-user", "--command-timeout", "--chroot")),
+                     long_lone=frozenset(("--askpass", "--background", "--preserve-env",
+                                          "--set-home", "--login", "--non-interactive",
+                                          "--shell", "--stdin", "--reset-timestamp",
+                                          "--remove-timestamp", "--validate"))),
+    "doas": _Wrapper(short_value="uC", short_lone="nsL"),
+    "nice": _Wrapper(short_value="n", long_value=frozenset(("--adjustment",))),
+    "timeout": _Wrapper(short_value="sk", short_lone="v", operands=1,
+                        long_value=frozenset(("--signal", "--kill-after")),
+                        long_lone=frozenset(("--preserve-status", "--foreground", "--verbose"))),
+    "stdbuf": _Wrapper(short_value="ioe",
+                       long_value=frozenset(("--input", "--output", "--error"))),
+    "xargs": _Wrapper(short_value="adEILnPs", short_lone="0oprtxeil",
+                      long_value=frozenset(("--arg-file", "--delimiter", "--max-args",
+                                            "--max-procs", "--max-chars",
+                                            "--process-slot-var")),
+                      long_lone=frozenset(("--null", "--open-tty", "--interactive",
+                                           "--no-run-if-empty", "--verbose", "--exit",
+                                           "--show-limits", "--eof", "--replace",
+                                           "--max-lines"))),
+}
+_FIND_EXECS = frozenset(("-exec", "-execdir", "-ok", "-okdir"))
+_ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+_NICE_NUMBER_RE = re.compile(r"-\d+")
+
+
+def _flag_skips(spec: _Wrapper, word: str) -> tuple[int, ...]:
+    """How many words a wrapper flag consumes, itself included: (1,) alone, (2,) with its value,
+    and (1, 2) for a flag the table doesn't know, so it is read both ways."""
+    if word.startswith("--"):
+        name, has_value, _ = word.partition("=")
+        if has_value or name in spec.long_lone:
+            return (1,)
+        return (2,) if name in spec.long_value else (1, 2)
+    for at, letter in enumerate(word[1:], 1):
+        if letter in spec.short_value:
+            return (1,) if at < len(word) - 1 else (2,)
+        if letter not in spec.short_lone:
+            return (1, 2)
+    return (1,)
+
+
+def _command_spans(stage, bindings: dict[str, tuple[int, str]]) -> list[tuple[int, int]]:
+    """Each `(start, end)` word span of a simple stage where a command begins: the whole stage,
+    then the command past each wrapper in `_WRAPPERS` (`env git push`, `sudo -u me git push`,
+    `builtin command git push`), and the command after each `find -exec`, `-execdir`, `-ok` and
+    `-okdir`, ending at its `;` or `{} +`. `command -v` and `-V` run nothing.
+
+    A flag the wrapper's table doesn't know, or a word the command line never set (`env $X git`),
+    is read both ways, alone and as taking the next word, so a wrapper the reader can't fully
+    parse over-reads and never under-reads. Spans come in word order, each once."""
+    words = [_expand(w.text, stage.pos, bindings) for w in stage.words]
+    unset = [bool(w.scripts) or "$" in text or "`" in text
+             for w, text in zip(stage.words, words)]
+    todo = [(0, len(words))] if words else []
+    seen: set[tuple[int, int]] = set()
+    while todo:
+        start, end = todo.pop()
+        if start >= end or (start, end) in seen:
+            continue
+        seen.add((start, end))
+        name = os.path.basename(words[start])
+        if name == "find":
+            todo += _find_execs(words, start, end)
+        spec = _WRAPPERS.get(name)
+        if spec is None:
+            continue
+        # States in the wrapper's words: (word index, operands still to come, flags still read).
+        at = [(start + 1, spec.operands, True)]
+        visited: set[tuple[int, int, bool]] = set()
+        while at:
+            state = at.pop()
+            i, operands, flags = state
+            if i >= end or state in visited:
+                continue
+            visited.add(state)
+            word = words[i]
+            if unset[i]:
+                at += [(i + 1, operands, flags), (i + 2, operands, flags)]
+                if operands:
+                    at.append((i + 1, operands - 1, flags))
+                todo.append((i, end))
+            elif flags and word == "--":
+                at.append((i + 1, operands, False))
+            elif flags and name == "env" and word == "-":
+                at.append((i + 1, operands, flags))
+            elif flags and word.startswith("-") and len(word) > 1:
+                if name == "command" and not word.startswith("--") \
+                        and ("v" in word or "V" in word):
+                    continue                    # `command -v git` names, runs nothing
+                if name == "nice" and _NICE_NUMBER_RE.fullmatch(word):
+                    at.append((i + 1, operands, flags))
+                    continue
+                at += [(i + skip, operands, flags) for skip in _flag_skips(spec, word)]
+            elif spec.assigns and _ASSIGNMENT_RE.match(word):
+                at.append((i + 1, operands, flags))
+            elif operands:
+                at.append((i + 1, operands - 1, flags))
+            else:
+                todo.append((i, end))
+    return sorted(seen, key=lambda span: (span[0], -span[1]))
+
+
+def _find_execs(words: list[str], start: int, end: int) -> list[tuple[int, int]]:
+    """The command span after each `-exec`-like action of the `find` at `start`, up to its `;`,
+    or its `+` right after a `{}`; an unterminated one runs to `end`."""
+    found: list[tuple[int, int]] = []
+    i = start + 1
+    while i < end:
+        if words[i] in _FIND_EXECS:
+            j = i + 1
+            while j < end and not (words[j] == ";" or (words[j] == "+" and words[j - 1] == "{}")):
+                j += 1
+            found.append((i + 1, j))
+            i = j
+        i += 1
+    return found
+
+
+def _argv_at(stage, span: tuple[int, int], bindings: dict[str, tuple[int, str]]) -> list[str]:
+    """The expanded argv of the command at `span` in `stage`, its process substitutions left out
+    as `_arguments` does."""
+    start, end = span
+    words = stage.words[start:end]
+    return [_expand(w.text, stage.pos, bindings)
+            for w in (words[0], *(w for w in words[1:]
+                                  if not (w.bare and w.text[:2] in ("<(", ">("))))]
+
+
+def _arguments(simple: bash_reader.Simple, after: int = 1) -> list[bash_reader.Word]:
+    """The words of `simple` from index `after` on, leaving out each process substitution
+    (`>(cat)`): it is a file the shell opens, no argument a command's flags or operands are read
+    from."""
+    return [w for w in simple.words[after:] if not (w.bare and w.text[:2] in ("<(", ">("))]
+
+
+def _simples_of(stage) -> list[bash_reader.Simple]:
+    """Every simple command in a stage: itself, or those inside a compound's bodies."""
+    if isinstance(stage, bash_reader.Simple):
+        return [stage]
+    found: list[bash_reader.Simple] = []
+    for body in stage.bodies:
+        found += [event[1] for event in bash_reader.iter_commands(body) if event[0] == "simple"]
+    return found
+
+
+def _stage_heredocs(stage) -> list[bash_reader.Heredoc]:
+    """Every heredoc redirected on a stage or on a command inside it."""
+    found = [r.heredoc for r in stage.redirects if r.heredoc is not None]
+    if not isinstance(stage, bash_reader.Simple):
+        for body in stage.bodies:
+            for event in bash_reader.iter_commands(body):
+                if event[0] in ("simple", "enter"):
+                    found += [r.heredoc for r in event[1].redirects if r.heredoc is not None]
+    return found
+
+
+def _nested_heredocs(stage) -> list[bash_reader.Heredoc]:
+    """Every heredoc nested anywhere in a stage's words and redirects (`eval "$(cat <<EOF ...)"`),
+    not counting the ones redirected on the stage itself."""
+    found: list[bash_reader.Heredoc] = []
+    todo = _stage_scripts(stage)
+    while todo:
+        script = todo.pop()
+        for event in bash_reader.iter_commands(script):
+            if event[0] in ("simple", "enter"):
+                found += [r.heredoc for r in event[1].redirects if r.heredoc is not None]
+                todo += _stage_scripts(event[1])
+    return found
+
+
+def _simple_runs_shell(simple: bash_reader.Simple) -> bool:
+    """True if a command `simple` runs, past any wrapper (`xargs sh`, `env bash`), is a shell."""
+    words = [_expand(w.text, simple.pos, {}) for w in simple.words]
+    return any(os.path.basename(words[start]) in _SHELLS
+               for start, _end in _command_spans(simple, {}))
+
+
+def _runs_shell(stage) -> bool:
+    """True if the stage is a shell, `xargs` naming one, or a compound holding either."""
+    return any(_simple_runs_shell(simple) for simple in _simples_of(stage))
+
+
+def _code_of(stage, pipeline: bash_reader.Pipeline, index: int,
+             bindings: dict[str, tuple[int, str]] | None = None) -> list[tuple[str, str | None]]:
+    return [(code, override) for code, override, _heredoc in _code_items(
+        stage, pipeline, index, bindings)]
+
+
+def _code_items(stage, pipeline: bash_reader.Pipeline, index: int,
+                bindings: dict[str, tuple[int, str]] | None = None,
+                ) -> list[tuple[str, str | None, bash_reader.Heredoc | None]]:
+    """(code text, directory override, heredoc) for everything the stage runs as code. The override
+    is `_DEFERRED` for code that runs later (a `trap`), which the walk reads from every directory
+    in force until the end of its scope, and None otherwise. The heredoc is the one whose body the
+    text is, or None.
+
+    The text bash hands a shell: the literal code of `eval`, `trap` and a shell's `-c`; a heredoc
+    or here-string on a shell, `source` or `.`; every heredoc nested in the words and redirects of
+    such a command; a heredoc on a compound that runs a shell; and the heredocs and literal words
+    of a stage with a shell further down its pipeline."""
+    bindings = bindings if bindings is not None else {}
+    code: list[tuple[str, str | None, bash_reader.Heredoc | None]] = []
+    if isinstance(stage, bash_reader.Simple):
+        reads_stdin = False
+        for span in _command_spans(stage, bindings):
+            argv = _argv_at(stage, span, bindings)
+            name = os.path.basename(argv[0])
+            if name in _SHELLS or name in _CODE_RUNNERS:
+                payload = _shell_code(name, argv)
+                if payload:
+                    code.append((payload, _DEFERRED if name == "trap" else None, None))
+            reads_stdin = reads_stdin or name in _SHELLS or name in _SOURCERS or name == "eval"
+        if reads_stdin:
+            code += _stdin_code(stage, bindings)
+            code += [(h.body, None, h) for h in _nested_heredocs(stage)]
+    elif any(r.op in ("<<", "<<-", "<<<") for r in stage.redirects) and _runs_shell(stage):
+        code += _stdin_code(stage, bindings)
+    if _shell_after(pipeline)[index]:
+        code += [(h.body, None, h) for h in _stage_heredocs(stage)]
+        for simple in _simples_of(stage):
+            args = [_expand(w.text, simple.pos, bindings) for w in _arguments(simple)]
+            code += [(arg, None, None) for arg in args]
+            if len(args) > 1:
+                code.append((" ".join(args), None, None))
+    return code
+
+
+@functools.lru_cache(maxsize=64)
+def _shell_after(pipeline: bash_reader.Pipeline) -> tuple[bool, ...]:
+    """For each stage of the pipeline, whether a later stage runs a shell. One pass from the end,
+    so a long pipeline is read once."""
+    flags: list[bool] = []
+    later = False
+    stages = pipeline.stages
+    for index in range(len(stages) - 1, -1, -1):
+        flags.append(later)
+        if index:                   # the first stage has nothing before it to be read for
+            later = later or _runs_shell(stages[index])
+    return tuple(reversed(flags))
+
+
+def _stdin_code(stage, bindings: dict[str, tuple[int, str]]) -> list[tuple[str, str | None, bash_reader.Heredoc | None]]:
+    """The heredoc bodies and here-strings redirected onto a stage's input."""
+    code: list[tuple[str, str | None, bash_reader.Heredoc | None]] = []
+    for redirect in stage.redirects:
+        if redirect.heredoc is not None:
+            code.append((redirect.heredoc.body, None, redirect.heredoc))
+        elif redirect.op == "<<<" and redirect.target is not None:
+            code.append((_expand(redirect.target.text, getattr(stage, "pos", 0), bindings), None, None))
+    return code
+
+
+def _walk(script: bash_reader.Script, cwd: str, depth: int,
+          bindings: dict[str, tuple[int, str]] | None = None):
+    """Yield `(stage, cwd, bindings)` for every simple command and compound command in `script`,
+    in order, with the directory in force. Every nested script and every piece of code a stage
+    runs is walked too. A subshell, a stage of a multi-stage pipeline, a nested script and a
+    backgrounded pipeline restore the directory when they end; `cd`, `pushd` and `popd` move it,
+    and a directory they can't name is unresolved. Past `_MAX_CODE_DEPTH` code strings it raises."""
+    if depth > _MAX_CODE_DEPTH:
+        raise RecursionError(f"shell code nested past {_MAX_CODE_DEPTH} levels")
+    if bindings is None:
+        bindings = _literal_bindings(script)
+    pushed: list[str] = []
+    scopes: list[list[tuple[str, list[str]]]] = [[]]   # a trap's code and each directory it may run in
+    marks: list[tuple[bool, str, tuple[str, ...]]] = []
+    started: dict[int, tuple[str, tuple[str, ...]]] = {}
+    for event in bash_reader.iter_commands(script):
+        kind = event[0]
+        if kind == "pipeline":
+            saved = started.pop(id(event[1]), None)
+            if saved and event[1].background:
+                cwd, pushed = saved[0], list(saved[1])
+            continue
+        if kind == "leave":
+            restore, saved_cwd, saved_pushed = marks.pop()
+            if restore:
+                for code, directories in scopes.pop():
+                    for directory in directories:
+                        yield from _walk(_parsed(code), directory, depth + 1)
+                cwd, pushed = saved_cwd, list(saved_pushed)
+                _note_directory(scopes[-1], cwd)
+            continue
+        stage, pipeline, index = event[1], event[2], event[3]
+        before = (cwd, tuple(pushed))
+        if index == 0 and pipeline.background:
+            started[id(pipeline)] = before
+        multi = len(pipeline.stages) > 1
+        if kind == "enter":
+            restore = stage.kind == "subshell" or multi
+            marks.append((restore, cwd, tuple(pushed)))
+            if restore:
+                scopes.append([])
+        for sub in _stage_scripts(stage):
+            if not sub.separate:
+                yield from _walk(sub, cwd, depth, bindings)
+            else:
+                yield from _walk(sub, cwd, depth + 1)
+        yield stage, cwd, bindings
+        for code, override, _heredoc in _code_items(stage, pipeline, index, bindings):
+            if override == _DEFERRED:
+                scopes[-1].append((code, [cwd]))
+            else:
+                yield from _walk(_parsed(code), cwd, depth + 1)
+        if kind == "simple":
+            cwd = _moved_directory(stage, cwd, pushed, bindings)
+            if multi:
+                cwd, pushed = before[0], list(before[1])
+            _note_directory(scopes[-1], cwd)
+    for code, directories in scopes[0]:
+        for directory in directories:
+            yield from _walk(_parsed(code), directory, depth + 1)
+
+
+def _note_directory(traps: list[tuple[str, list[str]]], cwd: str) -> None:
+    for _code, directories in traps:
+        if cwd not in directories:
+            directories.append(cwd)
+
+
+def _moved_directory(simple: bash_reader.Simple, cwd: str, pushed: list[str],
+                     bindings: dict[str, tuple[int, str]]) -> str:
+    """The directory in force after `simple`: `cd`, `pushd` and `popd` move it, anything else
+    leaves it. `pushed` is the `pushd` stack, changed in place."""
+    if not simple.words or simple.words[0].text not in _DIRECTORY_VERBS:
+        return cwd
+    verb = simple.words[0].text
+    args = [_expand(w.text, simple.pos, bindings) for w in _arguments(simple)]
+    if verb == "cd":
+        while args and args[0] in _CD_FLAGS:
+            args.pop(0)
+        if args[:1] == ["--"]:
+            args.pop(0)
+    word = args[0] if args else None
+    if verb == "popd":
+        return pushed.pop() if pushed else "$OLDPWD"
+    if word.startswith(("-", "+")) if word else verb == "pushd":
+        return "$OLDPWD"
+    if verb == "pushd":
+        pushed.append(cwd)
+    return _landing_path(word or "~", cwd)
+
+
+@functools.lru_cache(maxsize=16)
+def _stages(cmd: str, start: str) -> tuple[tuple, ...]:
+    """The walk of `cmd` from `start`, kept so the write check, the denials and the lease read one
+    walk of one parse."""
+    return tuple(_walk(_parsed(cmd), start, 0))
 
 
 def _bash_write_targets(cmd: str, start: str = "") -> list[str]:
     """The files a bash command writes, at the path each lands on, as far as its text says.
     Relative paths start at `start`, itself relative to the project root.
 
-    Covers redirects, `tee`, the in-place editors `sed -i` and `perl -i`, and the file verbs
-    in `_FILE_VERB_RE`. Called on heredoc-stripped input, so heredoc prose names nothing.
-
-    `-c "..."` payloads go first (v0.3.11): their `>` and `>=` are code, and they stay out of
-    reach. An operator in literal text is not a redirect (fb-48a328898d07); see
-    `_literal_text_mask`. A path-likeness filter drops what survives when the mask gives up.
+    Covers redirects (on simple commands and on compounds), `tee`, the in-place editors `sed -i`
+    and `perl -i`, and the file verbs in `_FILE_VERBS`. The command is read from its tree, so
+    heredoc prose, quoted text and a `>` in `python -c "1 > 2"` name nothing, while code bash runs
+    from a string (`bash -c`, `eval`, `trap`, a heredoc on a shell) is read as code. A path-likeness
+    filter drops what survives.
 
     `$NAME` resolves when the command itself assigned it; see `_literal_bindings`. Any other
     target holding a `$` or a backtick comes back unexpanded and fails closed; see
-    `_is_unresolved`. `find -exec`, `xargs` and `sudo` hide a file verb from this reading.
+    `_is_unresolved`. `find -exec`, `xargs` and `sudo` hide a file verb from this reading, though
+    `tee`, `sed` and `perl` are read at any word that starts outside a quote.
     """
     if not _may_write(cmd):
         return []
-    cleaned = _strip_c_payloads(cmd)
-    literal = _literal_text_mask(cleaned)
-    labels = _case_labels(cleaned, literal)
-    starts = _command_starts(cleaned, literal, labels)
-    bindings = _literal_bindings(cleaned, literal, starts, labels)
-    cwds = _cwd_scopes(cleaned, literal, start, bindings, labels, starts)
-    named: list[tuple[int, str]] = []
-    verb_files: list[tuple[int, str, str]] = []
-    for m in _REDIRECT_RE.finditer(cleaned):
-        if not literal[m.start()]:
-            named += [(m.start(), word) for word in _redirect_words(cleaned, m.end())]
-    for m in _WRITER_RE.finditer(cleaned):
-        if not literal[m.start()]:
-            args = _command_args(cleaned, m.end(), literal)
-            files = ([a for a in args if not a.startswith("-")] if m[1] == "tee"
-                     else _inplace_files(m[1], args))
-            named += [(m.start(), f) for f in files]
-    for m in _FILE_VERB_RE.finditer(cleaned):
-        if not literal[m.start()] and m.start() in starts:
-            args = _command_args(cleaned, m.end(), literal)
+    redirected: list[str] = []
+    written: list[str] = []
+    changed: list[str] = []
+    for stage, cwd, bindings in _stages(cmd, start):
+        for redirect in stage.redirects:
+            if redirect.target is not None and redirect.op in _WRITE_OPS:
+                _name_target(redirected, _expand(redirect.target.text, redirect.pos, bindings), cwd)
+        if not isinstance(stage, bash_reader.Simple) or not stage.words:
+            continue
+        words = stage.words
+        for j, word in enumerate(words):
+            writer = os.path.basename(word.text)
+            if word.bare and writer in _WRITERS:
+                args = [w.text for w in _arguments(stage, j + 1)]
+                files = ([a for a in args if not a.startswith("-")] if writer == "tee"
+                         else _inplace_files(writer, args))
+                for file in files:
+                    _name_target(written, _expand(file, stage.pos, bindings), cwd)
+        verb = _stage_name(stage, bindings)
+        if verb in ("git", "patch"):
+            argv = [_expand(w.text, stage.pos, bindings) for w in (words[0], *_arguments(stage))]
+            tree = _tree_written(verb, argv, cwd)
+            if tree is not None:
+                changed.append(tree)
+            continue
+        if verb in _FILE_VERBS:
+            raw = [w.text for w in _arguments(stage)]
             # Expanded first: a value can be a flag, which changes what the operands mean.
-            words = [_expand(a, m.start(), bindings) for a in args]
-            files = _file_verb_targets(m[1], words)
-            split = {w for a, w in zip(args, words)
-                     if _splits_when_used(a, m.start(), bindings)}
-            verb_files += [(m.start(), m[1], f) for f in [*files, *sorted(split - set(files))]]
-    targets: list[str] = []
-    for pos, raw in named:
-        tok = _expand(raw, pos, bindings)
-        if tok not in _SKIP_TARGETS and (_is_unresolved(tok) or _looks_like_file_target(tok)):
-            targets.append(_landing_path(tok, _cwd_at(cwds, pos)))
-    for pos, verb, tok in verb_files:     # an operand is a path, so no path-likeness filter
-        path = _landing_path(tok, _cwd_at(cwds, pos))
-        if tok not in _SKIP_TARGETS and not (verb == "rm" and _is_regenerable(path)):
-            targets.append(path)
-    for pos, body in _backtick_bodies(cleaned):     # the redirects above saw this text
-        found = _bash_write_targets(body, _cwd_at(cwds, pos))
-        targets += [target for target in found if target not in targets]
-    return targets
+            args = [_expand(a, stage.pos, bindings) for a in raw]
+            files = _file_verb_targets(verb, args)
+            split = {w for a, w in zip(raw, args) if _splits_when_used(a, stage.pos, bindings)}
+            for tok in [*files, *sorted(split - set(files))]:   # an operand is a path: no filter
+                path = _landing_path(tok, cwd)
+                if tok not in _SKIP_TARGETS and not (verb == "rm" and _is_regenerable(path)):
+                    changed.append(path)
+    return list(dict.fromkeys([*redirected, *written, *changed]))
+
+
+def _tree_written(verb: str, argv: list[str], cwd: str) -> str | None:
+    """The whole work tree, as `<tree>/**`, when a `git` or `patch` call can rewrite files in it,
+    else None (fb-1303f39d14a6). Which files a patch, merge or stash touches is not in the
+    command's text, so the call names every file of the tree it runs in, and the writable check
+    fails closed wherever that tree is not writable as a whole: the shared tree in `reviewing`,
+    while a builder's own worktree stays writable in `building`."""
+    if verb == "patch":
+        directory = cwd
+        for i, arg in enumerate(argv[1:], 1):
+            if arg in ("-d", "--directory"):
+                directory = _landing_path(argv[i + 1] if i + 1 < len(argv) else "", cwd)
+            elif arg.startswith("--directory="):
+                directory = _landing_path(arg.partition("=")[2], cwd)
+            elif arg.startswith("-d") and len(arg) > 2:
+                directory = _landing_path(arg[2:], cwd)
+        if any(a in ("--dry-run", "-C", "--check") for a in argv[1:]):
+            return None
+        return _tree_glob(directory)
+    args, directory = _git_call(argv, cwd)
+    if not args or args[0] not in _GIT_TREE_WRITERS or not _git_writes_files(args[0], args[1:]):
+        return None
+    return _tree_glob(_git_work_tree(directory))
+
+
+def _git_writes_files(sub: str, rest: list[str]) -> bool:
+    """False only for the forms of a tree-writing subcommand that leave every file alone: they
+    read, or touch the index or refs alone."""
+    if "-h" in rest or "--help" in rest:
+        return False
+    short = "".join(a[1:] for a in rest if a.startswith("-") and not a.startswith("--"))
+    if sub == "reset":
+        return any(a in ("--hard", "--merge", "--keep") for a in rest)
+    if sub == "stash":
+        op = next((a for a in rest if not a.startswith("-")), None)
+        return op in (None, "push", "save", "pop", "apply", "branch")
+    if sub == "apply":
+        reports = any(a in ("--check", "--stat", "--numstat", "--summary") for a in rest)
+        return "--cached" not in rest and not (reports and "--apply" not in rest)
+    if sub == "clean":
+        return "--dry-run" not in rest and "n" not in short
+    if sub == "restore":
+        return not (("--staged" in rest or "S" in short)
+                    and not ("--worktree" in rest or "W" in short))
+    if sub == "rm":
+        return "--cached" not in rest
+    if sub == "checkout":
+        return bool(rest)
+    return True
+
+
+def _git_work_tree(directory: str) -> str:
+    """The work tree a git call in `directory` acts on: a builder's worktree under
+    `worktrees/<name>`, the project root ("") anywhere else inside it, and `directory` itself
+    outside the project or when the shell alone can name it."""
+    if _is_unresolved(directory):
+        return directory
+    rel = directory
+    if os.path.isabs(directory):
+        try:
+            rel = str(Path(directory).resolve().relative_to(ledger.project_root().resolve()))
+        except (ValueError, OSError):
+            return directory
+    parts = [part for part in rel.split("/") if part not in ("", ".")]
+    if parts[:1] == [".."]:
+        return rel
+    if len(parts) >= 2 and parts[0] == "worktrees":
+        return "/".join(parts[:2])
+    return ""
+
+
+def _tree_glob(tree: str) -> str:
+    return f"{tree.rstrip('/')}/**" if tree else "**"
+
+
+def _name_target(targets: list[str], tok: str, cwd: str) -> None:
+    if tok not in _SKIP_TARGETS and (_is_unresolved(tok) or _looks_like_file_target(tok)):
+        targets.append(_landing_path(tok, cwd))
 
 
 def _is_regenerable(path: str) -> bool:
@@ -680,72 +1186,160 @@ def _is_regenerable(path: str) -> bool:
     return not _is_unresolved(path) and not _REGENERABLE_DIRS.isdisjoint(path.split("/"))
 
 
-def _command_starts(cmd: str, literal: bytearray, labels: set[int]) -> set[int]:
-    """Where each statement's first word begins, and each word after its `VAR=x` prefixes and
-    redirects. One forward pass, so a separator in literal text splits nothing and a long
-    statement stays linear."""
-    starts: set[int] = set()
-    boundaries = [m.end() for m in _STATEMENT_START_RE.finditer(cmd) if not literal[m.start()]]
-    boundaries += [i + 1 for i in labels if cmd[i] == ")"]
-    for i in [0, *boundaries]:
-        i = _skip_blanks(cmd, i)
-        while i not in starts:
-            starts.add(i)
-            end = None if i >= len(cmd) or literal[i] else _prefix_end(cmd, i)
-            if end is None:
-                break
-            i = _skip_blanks(cmd, end)
-    return starts
-
-
-def _prefix_end(cmd: str, i: int) -> int | None:
-    """The index past the `VAR=x` or redirect at `i`, or None if a command word starts here."""
-    env = _ENV_WORD_RE.match(cmd, i)
-    if env:
-        return env.end() if cmd[env.end():env.end() + 1] in _WORD_END else _shell_word(
-            cmd, env.end())[1]
-    redirect = _PREFIX_REDIRECT_RE.match(cmd, i)
-    if not redirect:
-        return None
-    if redirect["copy"]:
-        return redirect.end()
-    word, end = _shell_word(cmd, redirect.end())
-    return None if word is None else end
-
-
-def _named_commands(cmd: str, names: frozenset[str], start: str = "",
-                    depth: int = 0) -> list[tuple[list[str], str]]:
+def _named_commands(cmd: str, names: frozenset[str], start: str = "") -> list[tuple[list[str], str]]:
     """Each command `cmd` runs under one of `names`, on any path, as (argv, the directory it runs
-    in), its words expanded. Called on heredoc-stripped input. Reads `bash -c`, `eval`, `trap` and
-    backtick bodies too. Only a named command's argv is read, so a line of keywords stays linear.
+    in), its words expanded. Reads what the tree holds: every command in a compound, a
+    substitution or a backtick, and the code of `bash -c`, `eval`, `trap` and heredocs a shell
+    reads.
 
     A name the command line never set stays unread: `$G push` could be anything, and refusing it
     would refuse `$PYTHON -m pytest`. The same goes for a substitution before the command word.
-    `sudo`, `env` and the like hide a command from this reading. Code nested past
+    A command behind a wrapper is read too; see `_command_spans`. Code nested past
     `_MAX_CODE_DEPTH` raises, which `pre_tool` turns into a refusal."""
-    if depth > _MAX_CODE_DEPTH:
-        raise RecursionError(f"shell code nested past {_MAX_CODE_DEPTH} levels")
-    literal = _literal_text_mask(cmd)
-    labels = _case_labels(cmd, literal)
-    starts = _command_starts(cmd, literal, labels)
-    bindings = _literal_bindings(cmd, literal, starts, labels)
-    cwds = _cwd_scopes(cmd, literal, start, bindings, labels, starts)
+    return [(argv, cwd) for argv, cwd in _commands(cmd, start)
+            if os.path.basename(argv[0]) in names]
+
+
+def _commands(cmd: str, start: str = "") -> list[tuple[list[str], str]]:
+    """Every command `cmd` runs, as `_named_commands` reads them, before any name filter."""
     found: list[tuple[list[str], str]] = []
-    for pos in sorted(starts):
-        word = _shell_word(cmd, pos)[0] if cmd[pos:pos + 1] not in ("", "#") else None
-        name = os.path.basename(_expand(word, pos, bindings)) if word else ""
-        if name not in names and name not in _CODE_RUNNERS:
+    for stage, cwd, bindings in _stages(cmd, start):
+        if not isinstance(stage, bash_reader.Simple):
             continue
-        argv = [_expand(a, pos, bindings) for a in _command_args(cmd, pos, literal)]
-        cwd = _cwd_at(cwds, pos)
-        if name in names:
-            found.append((argv, cwd))
-        code = _shell_code(name, argv)
-        if code:
-            found += _named_commands(_strip_heredocs(code), names, cwd, depth + 1)
-    for pos, body in _backtick_bodies(cmd):
-        found += _named_commands(body, names, _cwd_at(cwds, pos), depth + 1)
+        for span in _command_spans(stage, bindings):
+            argv = _argv_at(stage, span, bindings)
+            if argv:
+                found.append((argv, cwd))
     return found
+
+
+def _deny_bash_text(cmd: str) -> str:
+    """`cmd` as the legacy `deny_bash` patterns read it: with the span of every closed heredoc
+    removed, so prose in a body trips nothing, unless a shell reads the body, which then stays
+    as the text it runs (with its own data heredocs cut). An unquoted body's `$( )` and backtick
+    spans stay, appended where the body was, since they run. A heredoc inside a backtick span is
+    read from its own string, so it stays. A command with no `<<` is returned as it is."""
+    return cmd if "<<" not in cmd else _cut_text(cmd, 0, False)
+
+
+def _cut_text(cmd: str, depth: int, programs: bool) -> str:
+    """`cmd` with its heredoc data cut out, as `_deny_bash_text` says. With `programs`, the
+    program string of a `-c` flag goes too (`python3 -c "S=1"`): it is code of another process,
+    which can't rebind a name here."""
+    if depth > _MAX_CODE_DEPTH:
+        raise RecursionError(f"heredocs nested past {_MAX_CODE_DEPTH} levels")
+    script = _parsed(cmd)
+    cuts: list[tuple[int, int, str]] = []
+    todo = [script]
+    while todo:
+        for event in bash_reader.iter_commands(todo.pop()):
+            if event[0] not in ("simple", "enter"):
+                continue
+            stage, pipeline, index = event[1], event[2], event[3]
+            if programs and isinstance(stage, bash_reader.Simple):
+                program = _program_word(stage)
+                if program is not None:
+                    cuts.append((program.pos, program.end, ""))
+            read = {h for _, _, h in _code_items(stage, pipeline, index) if h is not None}
+            for redirect in stage.redirects:
+                heredoc = redirect.heredoc
+                if heredoc is None or not heredoc.closed:
+                    continue
+                kept = [] if heredoc.quoted else [
+                    _cut_text(f"{span}\n", depth + 1, programs) for span in heredoc.spans]
+                if heredoc in read:
+                    kept.append(_cut_text(heredoc.body, depth + 1, programs))
+                cuts.append((heredoc.span[0], heredoc.span[1], "".join(kept)))
+            todo += [s for s in _stage_scripts(stage) if not s.separate]
+    if not cuts:
+        return cmd
+    cuts.sort()
+    pieces: list[str] = []
+    at = 0
+    for begin, end, replacement in cuts:
+        if begin >= at:
+            pieces += [cmd[at:begin], replacement]
+            at = end
+    return "".join(pieces) + cmd[at:]
+
+
+def _program_word(simple: bash_reader.Simple) -> bash_reader.Word | None:
+    """The word that is the program string of a `-c` flag (`bash -c 'S=1'`, `python3 -c "..."`):
+    the first word after the flag that is no flag itself."""
+    words = simple.words
+    for i, word in enumerate(words[1:], 1):
+        if word.text.startswith("-") and not word.text.startswith("--") and "c" in word.text:
+            return next((w for w in words[i + 1:] if not w.text.startswith(("-", "+"))), None)
+    return None
+
+
+def _literal_bindings(script: bash_reader.Script) -> dict[str, tuple[int, str]]:
+    """{name: (position, value)} for each variable the command assigns exactly once, at the
+    top level, so a use after it reads that value. Anything that could leave the name holding
+    another value leaves it out, and its uses fail closed: a second binder (`for`, `read`,
+    `+=`, `unset`), a subshell, a pipeline or a background command, a `X=a cmd` prefix, which
+    never reaches the next statement, or any second place the text could change it. Code the gate
+    can't read (`eval`, `source`) leaves every name out. The raw-text rules read the text with
+    heredoc data and `-c` program strings cut out, so prose in a body or the code of another
+    process spoils nothing.
+
+    An assignment inside `if` or after `&&` counts as taken."""
+    if "=" not in script.text or "$" not in script.text:
+        return {}
+    cmd = _cut_text(script.text, 0, True)
+    if _OPAQUE_CODE_RE.search(cmd):
+        return {}
+    bound: dict[str, tuple[int, str]] = {}
+    spoiled: set[str] = set()
+    for m in _REBINDER_RE.finditer(cmd):
+        spoiled.update(re.findall(r"[A-Za-z_]\w*", m[1] or m[2] or ""))
+    seen: set[str] = set()
+    for m in _MUTATION_RE.finditer(cmd):
+        name = m[1] or m[2]
+        (spoiled if name in seen else seen).add(name)
+
+    def bind(name: str, pos: int, value: str, extra: bool) -> None:
+        if name in bound or name in spoiled or extra:
+            spoiled.add(name)     # `bound` never holds a spoiled name, so no value copies one
+            bound.pop(name, None)
+        else:
+            bound[name] = (pos, _expand(value, pos, bound))
+
+    shared: list[bool] = []       # per open compound: does it run in a subshell of its own
+    hidden = 0
+    for event in bash_reader.iter_commands(script):
+        kind = event[0]
+        if kind == "enter":
+            subshell = (event[1].kind == "subshell" or len(event[2].stages) > 1
+                        or event[2].background)
+            shared.append(subshell)
+            hidden += subshell
+        elif kind == "leave":
+            hidden -= shared.pop()
+        elif kind == "simple":
+            simple, pipeline = event[1], event[2]
+            if hidden or len(pipeline.stages) > 1 or pipeline.background:
+                continue
+            if not simple.words:
+                for a in simple.assignments:
+                    bind(a.name, a.pos, a.value.text, a.append or a.array)
+            elif (simple.words[0].text in _DECLARERS and len(simple.words) == 2
+                  and not simple.redirects and not simple.assignments):
+                word = simple.words[1]
+                declared = _DECLARED_RE.match(word.text)
+                if declared:
+                    bind(declared[1], word.pos, word.text[declared.end():], bool(declared[2]))
+    return bound
+
+
+
+
+
+
+
+
+
+
 
 
 def _shell_code(name: str, argv: list[str]) -> str | None:
@@ -762,60 +1356,6 @@ def _shell_code(name: str, argv: list[str]) -> str | None:
     return None
 
 
-def _backtick_bodies(cmd: str) -> list[tuple[int, str]]:
-    """(position, code) of each backtick span, with one level of escapes off its own nested
-    backticks. A scan of its own, since `_literal_text_mask` stops marking at the first backtick
-    and a quoted backtick after it would shift every pair. `open_quotes` holds each `"` and `$(`
-    still open: a `'` is literal directly in a `"`, and quotes again in a `$(` inside one."""
-    if "`" not in cmd:
-        return []
-    spans: list[tuple[int, str]] = []
-    open_quotes: list[str] = []
-    i, n = 0, len(cmd)
-    while i < n:
-        c = cmd[i]
-        in_double = open_quotes[-1:] == ['"']
-        if c == "\\":
-            i += 2
-        elif c == "`":
-            end = i + 1
-            while end < n and cmd[end] != "`":
-                end += 2 if cmd[end] == "\\" else 1
-            if end < n:
-                spans.append((i, re.sub(r"\\([`\\$])", r"\1", cmd[i + 1:end])))
-            i = end + 1
-        elif cmd.startswith("$(", i):
-            open_quotes.append("(")
-            i += 2
-        elif c == '"':
-            if in_double:
-                open_quotes.pop()
-            else:
-                open_quotes.append(c)
-            i += 1
-        elif in_double:
-            i += 1
-        elif c == "(":
-            open_quotes.append(c)
-            i += 1
-        elif c == ")":
-            if open_quotes:
-                open_quotes.pop()
-            i += 1
-        elif c == "'":
-            end = cmd.find("'", i + 1)
-            i = n if end < 0 else end + 1
-        elif cmd.startswith("$'", i):
-            i += 2
-            while i < n and cmd[i] != "'":
-                i += 2 if cmd[i] == "\\" else 1
-            i += 1
-        elif c == "#" and (i == 0 or cmd[i - 1] in " \t\n;&|("):
-            end = cmd.find("\n", i)
-            i = n if end < 0 else end
-        else:
-            i += 1
-    return spans
 
 
 def _git_call(argv: list[str], cwd: str) -> tuple[list[str], str]:
@@ -835,48 +1375,6 @@ def _git_call(argv: list[str], cwd: str) -> tuple[list[str], str]:
     return argv[i:], directory
 
 
-def _case_labels(cmd: str, literal: bytearray) -> set[int]:
-    """Where each `case` label's own parens sit: the `)` that closes it, and a leading `(`. They
-    open no subshell, and code begins after the `)`. Parens in a label's extglob or `$( )`, and
-    in an arm's code, are not among them."""
-    labels: set[int] = set()
-    if "case" not in cmd:
-        return labels
-    stack: list[str] = []          # one of "subject", "label", "body" per open `case`
-    depth = 0                      # open parens inside the label being read
-    body_start = -1
-    for m in _CASE_TOKEN_RE.finditer(cmd):
-        token, pos = m[0], m.start()
-        if literal[pos]:
-            continue
-        state = stack[-1] if stack else None
-        at_start = pos == body_start or _at_command_position(cmd, pos)
-        if token == "case" and state in (None, "body") and at_start:
-            stack.append("subject")
-        elif state == "subject":
-            if token == "in":
-                stack[-1], depth = "label", 0
-        elif state == "label":
-            if token == "esac" and depth == 0:
-                stack.pop()
-            elif token == ")":
-                if depth:
-                    depth -= 1
-                else:
-                    labels.add(pos)
-                    stack[-1] = "body"
-                    body_start = _skip_blanks(cmd, m.end())
-            elif token == "(":
-                if depth or cmd[pos - 1] in _EXTGLOB_OPENERS:
-                    depth += 1
-                else:
-                    labels.add(pos)
-        elif state == "body":
-            if token.startswith(";"):
-                stack[-1], depth = "label", 0
-            elif token == "esac" and at_start:
-                stack.pop()
-    return labels
 
 
 def _file_verb_targets(verb: str, args: list[str]) -> list[str]:
@@ -940,50 +1438,10 @@ def _verb_operands(verb: str, args: list[str]) -> tuple[list[str], str | None, b
     return operands, target_dir, makes_dirs
 
 
-def _literal_bindings(cmd: str, literal: bytearray, starts: set[int],
-                      labels: set[int]) -> dict[str, tuple[int, str]]:
-    """{name: (position, value)} for each variable the command assigns exactly once, at the
-    top level, so a use after it reads that value. Anything that could leave the name holding
-    another value leaves it out, and its uses fail closed: a second binder (`for`, `read`,
-    `+=`, `unset`), a subshell, a `X=a cmd` prefix, which never reaches the next statement, or
-    any second place the text could change it. Code the gate can't read (`eval`, `source`)
-    leaves every name out.
-
-    An assignment inside `if` or after `&&` counts as taken."""
-    if "=" not in cmd or "$" not in cmd or _OPAQUE_CODE_RE.search(cmd):
-        return {}
-    bound: dict[str, tuple[int, str]] = {}
-    spoiled: set[str] = set()
-    for m in _REBINDER_RE.finditer(cmd):
-        if not literal[m.start()]:
-            spoiled.update(re.findall(r"[A-Za-z_]\w*", m[1] or m[2] or ""))
-    seen: set[str] = set()
-    for m in _MUTATION_RE.finditer(cmd):
-        name = m[1] or m[2]
-        (spoiled if name in seen else seen).add(name)
-    depth = scanned = 0
-    for m in _ASSIGNMENT_RE.finditer(cmd):
-        name = m[1]
-        if literal[m.start()] or m.start() not in starts:
-            continue
-        for pos in range(scanned, m.start()):
-            if cmd[pos] in "()" and not literal[pos] and pos not in labels:
-                depth = max(0, depth + (1 if cmd[pos] == "(" else -1))
-        scanned = m.start()
-        word, end = (("", m.end()) if cmd[m.end():m.end() + 1] in _WORD_END
-                     else _shell_word(cmd, m.end()))
-        after = _skip_blanks(cmd, end)
-        persists = after >= len(cmd) or cmd[after] in ";&|)\n#"
-        if name in bound or name in spoiled or m[2] or not persists or depth > 0:
-            spoiled.add(name)     # `bound` never holds a spoiled name, so no value copies one
-            bound.pop(name, None)
-        else:
-            bound[name] = (m.start(), _expand(word or "", m.start(), bound))
-    return bound
 
 
 def _expand(word: str, pos: int, bindings: dict[str, tuple[int, str]]) -> str:
-    """`word`, as `_shell_word` gave it, with each `$NAME` the command bound before `pos`, and
+    """`word`, as the reader gave it, with each `$NAME` the command bound before `pos`, and
     `$HOME`, filled in, and its `$`s plain again. A quoted or escaped `$` stays text. Unquoted,
     a value bash would split or glob stays unresolved, since it would not be this one word."""
 
@@ -1002,7 +1460,7 @@ def _expand(word: str, pos: int, bindings: dict[str, tuple[int, str]]) -> str:
 
 
 def _splits_when_used(word: str, pos: int, bindings: dict[str, tuple[int, str]]) -> bool:
-    """True if `word`, as `_shell_word` gave it, uses unquoted a name bound before `pos` to a
+    """True if `word`, as the reader gave it, uses unquoted a name bound before `pos` to a
     value bash would split or glob. Such a word is several words the argv reading can't see."""
     for m in _VARIABLE_RE.finditer(word):
         found = bindings.get(m[2] or m[3])
@@ -1027,168 +1485,20 @@ def _landing_path(target: str, cwd: str) -> str:
     return path if _is_unresolved(path) else os.path.normpath(path)
 
 
-def _at_command_position(cmd: str, i: int) -> bool:
-    while i > 0:
-        if cmd[i - 1] in " \t":
-            i -= 1
-        elif cmd[max(0, i - 2):i] == "\\\n":
-            i -= 2
-        else:
-            break
-    if i == 0 or cmd[i - 1] in _COMMAND_STARTERS:
-        return True
-    return _KEYWORD_BEFORE_RE.search(cmd, max(0, i - 6), i) is not None
 
 
-def _cwd_scopes(cmd: str, literal: bytearray, start: str, bindings: dict[str, tuple[int, str]],
-                labels: set[int], starts: set[int]) -> list[tuple[int, str]]:
-    """(position, directory) at each change of the `cd` in force, beginning at `start`. A `cd`
-    inside `( )` or `$( )` ends with it. `pushd` and `popd` move the same way, and a directory
-    they can't name is unresolved."""
-    scopes = [(0, start)]
-    saved: list[str] = []
-    pushed: list[str] = []
-    cwd = start
-    for m in _CWD_RE.finditer(cmd):
-        if literal[m.start()] or m.start() in labels:
-            continue
-        if m[0] == "(":
-            saved.append(cwd)
-        elif m[0] == ")":
-            if not saved:
-                continue
-            cwd = saved.pop()
-        elif m.start() in starts:
-            verb = m[0].strip()
-            word, _end = _shell_word(cmd, m.end())
-            word = _expand(word, m.start(), bindings) if word else word
-            if verb == "popd":
-                cwd = pushed.pop() if pushed else "$OLDPWD"
-            elif word.startswith(("-", "+")) if word else verb == "pushd":
-                cwd = "$OLDPWD"
-            else:
-                if verb == "pushd":
-                    pushed.append(cwd)
-                cwd = _landing_path(word or "~", cwd)
-        else:
-            continue
-        scopes.append((m.start(), cwd))
-    return scopes
 
 
-def _cwd_at(scopes: list[tuple[int, str]], pos: int) -> str:
-    return next(cwd for start, cwd in reversed(scopes) if start <= pos)
 
 
-def _skip_blanks(cmd: str, i: int) -> int:
-    while i < len(cmd):
-        if cmd[i] in " \t":
-            i += 1
-        elif cmd.startswith("\\\n", i):
-            i += 2
-        else:
-            break
-    return i
 
 
-def _shell_word(cmd: str, i: int) -> tuple[str | None, int]:
-    """The word starting at `i` after blanks, as bash reads it, and the index past it. None
-    if no word starts there. Quotes and escapes come off, and each `$` they governed is marked
-    for `_expand`, which every word bound for the gate passes through. An expansion stays as
-    text, which `_is_unresolved` then catches. An empty `""` is a word."""
-    i = start = _skip_blanks(cmd, i)
-    n = len(cmd)
-    out: list[str] = []
-    while i < n and cmd[i] not in _WORD_END:
-        c = cmd[i]
-        if c == "\\":
-            if cmd[i + 1:i + 2] != "\n":
-                out.append(cmd[i + 1:i + 2].replace("$", _LITERAL_DOLLAR))
-            i += 2
-        elif c == "'":
-            end = cmd.find("'", i + 1)
-            end = n if end < 0 else end
-            out.append(cmd[i + 1:end].replace("$", _LITERAL_DOLLAR))
-            i = end + 1
-        elif c == '"':
-            end = _double_quote_end(cmd, i) or n + 1
-            body = re.sub(r'\\(["\\$`])',
-                          lambda m: _LITERAL_DOLLAR if m[1] == "$" else m[1], cmd[i + 1:end - 1])
-            out.append(body.replace("$", _QUOTED_DOLLAR))
-            i = end
-        elif c == "`" or cmd.startswith("$(", i):
-            end = _substitution_end(cmd, i)
-            out.append(cmd[i:end])
-            i = end
-        else:
-            out.append(c)
-            i += 1
-    return ("".join(out), i) if i > start else (None, i)
 
 
-def _redirect_words(cmd: str, i: int) -> list[str]:
-    """The target at `i`, plus its head when a quote or backtick starts inside it. In text a
-    shell runs again, that quote closes the string the redirect sits in (`eval "echo > f"`),
-    so the head is the target. Elsewhere it is one more path to check, and fails closed."""
-    start = _skip_blanks(cmd, i)
-    word, end = _shell_word(cmd, start)
-    if not word:
-        return []
-    inner = _INNER_QUOTE_RE.search(cmd, start + 1, end)
-    head = _shell_word(cmd[start:inner.start()], 0)[0] if inner else None
-    if head and cmd.count("`", start, end) % 2:     # a backtick this word never closes
-        return [head]
-    return [word, head] if head else [word]
 
 
-def _substitution_end(cmd: str, start: int) -> int:
-    """Index just past the `$(...)` or backtick span at `start`, or the command's end. Quotes
-    inside `$(...)` are skipped, so a `)` in them closes nothing."""
-    if cmd[start] == "`":
-        end = cmd.find("`", start + 1)
-        return len(cmd) if end < 0 else end + 1
-    depth, i, n = 1, start + 2, len(cmd)
-    while i < n:
-        c = cmd[i]
-        if c == "\\":
-            i += 2
-            continue
-        if c == "'":
-            end = cmd.find("'", i + 1)
-            i = n if end < 0 else end + 1
-            continue
-        if c == '"':
-            i = _double_quote_end(cmd, i) or n
-            continue
-        depth += (c == "(") - (c == ")")
-        i += 1
-        if depth == 0:
-            return i
-    return n
 
 
-def _command_args(cmd: str, i: int, literal: bytearray) -> list[str]:
-    """The words of the command from `i` to the end of its statement, leaving out redirects
-    and the descriptor number before one."""
-    args: list[str] = []
-    while True:
-        i = _skip_blanks(cmd, i)
-        if i >= len(cmd) or cmd[i] in ";&|()\n" or (cmd[i] == "#" and literal[i]):
-            return args
-        if cmd.startswith(("<(", ">("), i):         # a process substitution is an argument
-            i = _substitution_end(cmd, i)
-            continue
-        if cmd[i] in "<>":
-            m = _REDIRECT_RE.match(cmd, i)
-            i = m.end() if m else i + 1
-            _word, i = _shell_word(cmd, i)
-            continue
-        word, end = _shell_word(cmd, i)
-        if word is None:
-            return args
-        if not (word.isdigit() and cmd[end:end + 1] in ("<", ">")):
-            args.append(word)
-        i = end
 
 
 def _inplace_files(editor: str, args: list[str]) -> list[str]:
@@ -1233,131 +1543,18 @@ def _inplace_files(editor: str, args: list[str]) -> list[str]:
     return files or [_FROM_STDIN]
 
 
-def _literal_text_mask(cmd: str) -> bytearray:
-    """1 at every position bash reads as literal text: quotes, escaped operators, comments,
-    arithmetic and `[[ ]]`, where `>` compares.
-
-    `$(...)` in double quotes is code again, so it is read by the same rules. The gate must
-    never lose a real redirect, so where this can't be sure it stops marking and the rest
-    of the command scans as code. That covers a backtick in double quotes, which runs a
-    command and can nest quotes; a complex `${`, `$'` and a bare backtick, whose quoting
-    rules differ; an unterminated quote; and text a shell runs again, such as `eval`,
-    `trap` or `| sh`. A false block costs a turn, and a missed
-    redirect is a write the gate never sees. Indirection (`$cmd "..."`) and a script
-    written then sourced are out of reach, as `bash -c` payloads are for the write check.
-    `_named_commands` does read those.
-    """
-    mask = _quoted_text_mask(cmd)
-    if any(not mask[m.start()] for m in _REEXEC_RE.finditer(cmd)):
-        return bytearray(len(cmd))
-    return mask
 
 
-def _quoted_text_mask(cmd: str) -> bytearray:
-    """The mask before any re-execution check: the same marks, with `eval` read as a word."""
-    mask = bytearray(len(cmd))
-    i, n = 0, len(cmd)
-    word_start = True
-    while i < n:
-        c = cmd[i]
-        at_word_start, word_start = word_start, c in " \t\n"
-        if c == "\\":
-            # Skipped so `\'` opens no quote. Only an operator is masked: `\tee` still runs tee.
-            if cmd[i + 1:i + 2] in _ESCAPABLE_OPERATORS:
-                mask[i + 1] = 1
-            i += 2
-            continue
-        if c == "`" or cmd.startswith("$'", i):
-            return mask
-        compare = None
-        if c == "$" or (at_word_start and c == "("):
-            compare = _ARITHMETIC_RE.match(cmd, i)
-        elif at_word_start and cmd.startswith("[[", i) and _at_command_position(cmd, i):
-            compare = _TEST_RE.match(cmd, i)
-        if compare:
-            mask[i:compare.end()] = b"\x01" * (compare.end() - i)
-            i = compare.end()
-            continue
-        if cmd.startswith("${", i):
-            param = _PARAMETER_RE.match(cmd, i)
-            if not param:
-                return mask
-            mask[i:param.end()] = b"\x01" * (param.end() - i)
-            i = param.end()
-            continue
-        if c == "'":
-            end = cmd.find("'", i + 1) + 1
-        elif c == '"':
-            end = _double_quote_end(cmd, i)
-            if end and _UNESCAPED_BACKTICK_RE.search(cmd, i, end):
-                return mask
-            if end:
-                _mask_double_quotes(cmd, i, end, mask)
-                i = end
-                continue
-        elif c == "#" and at_word_start:
-            newline = cmd.find("\n", i)
-            end = newline if newline >= 0 else n
-        else:
-            i += 1
-            continue
-        if not end:                               # unterminated quote
-            return mask
-        mask[i:end] = b"\x01" * (end - i)
-        i = end
-    return mask
 
 
-def _mask_double_quotes(cmd: str, start: int, end: int, mask: bytearray) -> None:
-    """Mark the double-quoted span, leaving each `$(...)` in it masked as the code it is."""
-    mask[start:end] = b"\x01" * (end - start)
-    i = start + 1
-    while i < end - 1:
-        if cmd[i] == "\\":
-            i += 2
-        elif arithmetic := _ARITHMETIC_RE.match(cmd, i):
-            i = arithmetic.end()
-        elif cmd.startswith("$(", i):
-            stop = _substitution_end(cmd, i)
-            mask[i:stop] = bytes(stop - i)
-            mask[i + 2:stop - 1] = _literal_text_mask(cmd[i + 2:stop - 1])
-            i = stop
-        else:
-            i += 1
 
 
-def _double_quote_end(cmd: str, start: int) -> int:
-    """Index just past the `"` closing the one at `start`, or 0 if it never closes. A `$(`
-    opens its own quoting, so a `"` inside one closes nothing here."""
-    i = start + 1
-    while i < len(cmd):
-        if cmd[i] == "\\":
-            i += 2
-        elif cmd[i] == '"':
-            return i + 1
-        elif cmd.startswith("$(", i):
-            i = _substitution_end(cmd, i)
-        else:
-            i += 1
-    return 0
 
 
 # Strip `python -c "<program>"` / `bash -c '<script>'` / `sh -c "..."` etc.
 # The embedded program is not shell — it won't be parsed for redirects.
-_C_PAYLOAD_RE = re.compile(
-    r"""(?:python[23]?|bash|sh|zsh|ksh|uv\s+run\s+python[23]?|uv\s+run)\s+
-        (?:[^'"\s<>;&|()`]+\s+){0,32}      # any flags before -c, bounded to stay linear
-        -c\s+
-        (?:"(?:[^"\\]|\\.)*"|'[^']*')        # the payload itself (quoted)
-    """,
-    re.VERBOSE,
-)
 
 
-def _strip_c_payloads(cmd: str) -> str:
-    """Remove `<interpreter> -c "..."` payloads so their contents don't
-    get scanned for shell redirects."""
-    return _C_PAYLOAD_RE.sub("", cmd)
 
 
 def _looks_like_file_target(tok: str) -> bool:
@@ -1423,102 +1620,14 @@ def is_command_denied(cmd: str, phase_spec: dict) -> bool:
     return any(_command_denied(cmd, d) for d in phase_spec.get("deny_commands", []))
 
 
-_HEREDOC_OPERATOR_RE = re.compile(r"(?<!<)<<(-?)(?!<)")
-_LINE_END_RE = re.compile(r"(?<!\\)\n")
 
 
-def _strip_heredocs(cmd: str, depth: int = 0) -> str:
-    """Take out what bash treats as heredoc data, before anything reads `cmd` as commands.
-
-    Prose in a body must not trip a check, but only what bash leaves unrun is data. So `<<` opens
-    a body only where `_quoted_text_mask` leaves it as code, an unquoted body keeps its
-    substitutions, and a body a shell reads stays. That mask, since the re-execution check in
-    `_literal_text_mask` would turn quoted text back into operators.
-
-    A body's quotes would shift how the text after it reads, so the mask is taken again after each
-    line of operators, and text before the first operator is never read from a body. A heredoc
-    with no closing line stays, and scans as code. Heredocs nested past `_MAX_CODE_DEPTH` raise,
-    which `pre_tool` turns into a refusal.
-    """
-    if depth > _MAX_CODE_DEPTH:
-        raise RecursionError(f"heredocs nested past {_MAX_CODE_DEPTH} levels")
-    start = 0
-    while cmd.find("<<", start) >= 0:
-        literal = _quoted_text_mask(cmd)
-        operators = [m for m in _HEREDOC_OPERATOR_RE.finditer(cmd, start)
-                     if not literal[m.start()] and not literal[m.start() + 1]]
-        line_end = next((m.start() for m in _LINE_END_RE.finditer(cmd, operators[0].end())
-                         if not literal[m.start()]), -1) if operators else -1
-        if line_end < 0:
-            return cmd
-        on_line = [m for m in operators if m.start() < line_end]
-        cmd, start = _take_bodies(cmd, on_line, line_end, literal, depth)
-    return cmd
 
 
-def _take_bodies(cmd: str, operators: list[re.Match[str]], line_end: int, literal: bytearray,
-                 depth: int) -> tuple[str, int]:
-    """`cmd` with `operators`, all on the line ending at `line_end`, and their bodies taken out,
-    and the index to go on from. Bodies follow the line in order, and what a body leaves goes back
-    after the line, where it is no argument of the command and an operator on this line can't
-    take it for its own body. Its own heredocs are stripped apart from the rest, since one can't
-    close past the body that holds it, and a substitution runs before a shell reads the body."""
-    starts = _command_starts(cmd, literal, _case_labels(cmd, literal))
-    line: list[str] = []
-    kept: list[str] = []
-    copied, body_start = operators[0].start(), line_end + 1
-    line.append(cmd[:copied])
-    for operator in operators:
-        word, word_end = _shell_word(cmd, operator.end())
-        indent = r"\t*" if operator[1] else ""
-        closing = None if word is None else re.compile(
-            rf"^{indent}{re.escape(word)}$", re.MULTILINE).search(cmd, body_start)
-        if not closing:
-            break
-        line.append(cmd[copied:operator.start()])
-        copied = word_end
-        body = cmd[body_start:closing.start()]
-        delimiter = cmd[operator.end():word_end].replace("\\\n", "")
-        if not set(delimiter) & set("'\"\\"):
-            kept += [_strip_heredocs(f"{span}\n", depth + 1) for span in _substitutions(body)]
-        if _shell_reads_body(cmd, operator.start(), line_end, starts, literal):
-            kept.append(_strip_heredocs(body, depth + 1))
-        body_start = closing.end() + 1
-    if body_start == line_end + 1:
-        return cmd, body_start
-    head = "".join(line) + cmd[copied:line_end + 1] + "".join(kept)
-    return head + cmd[body_start:], len(head)
 
 
-def _shell_reads_body(cmd: str, operator: int, line_end: int, starts: set[int],
-                      literal: bytearray) -> bool:
-    """True if the heredoc at `operator` may feed a shell: its own command is one, or a pipe to one
-    follows on the line. This errs towards code, as telling `bash script.sh <<EOF` or
-    `cat <<EOF; x | sh` apart means parsing flags and groups, and a false refusal costs a turn."""
-    if any(not literal[m.start()] for m in _PIPED_SHELL_RE.finditer(cmd, operator, line_end)):
-        return True
-    pos = max((s for s in starts if s <= operator), default=0)
-    while (end := _prefix_end(cmd, pos)) is not None:
-        pos = _skip_blanks(cmd, end)
-    word = _shell_word(cmd, pos)[0]
-    return word is not None and os.path.basename(word) in _SHELLS
 
 
-def _substitutions(body: str) -> list[str]:
-    """Each `$(...)` and backtick span in an unquoted heredoc body. Quotes are plain text there,
-    and a backslash is what keeps one from running."""
-    spans: list[str] = []
-    i, n = 0, len(body)
-    while i < n:
-        if body[i] == "\\" or body.startswith("$$", i):
-            i += 2
-        elif body[i] == "`" or body.startswith("$(", i):
-            end = _substitution_end(body, i)
-            spans.append(body[i:end])
-            i = end
-        else:
-            i += 1
-    return spans
 
 
 def stop(args=None) -> int:
@@ -1545,16 +1654,135 @@ def stop(args=None) -> int:
 
     phase = state["phase"]
     feature = state.get("feature")
+    # fb-5861062129e7: while a drive run owns the phase, or this session is a role it delegated
+    # to, the exit artifacts are not this session's to produce. The owner is read from the
+    # lease, never guessed per role.
+    from prusik import main_writer
+    from prusik.platform_adapter import get_adapter
+    try:
+        ref = get_adapter().session_ref(payload)
+    except Exception:  # noqa: BLE001 — no session id only drops the delegate check
+        ref = None
+    if main_writer.live_owner(ledger.project_root(), feature, ref.session if ref else None):
+        return 0
+    # fb-361ec4acd0ee: `sprint-start` stamped this session's live lease for drive on this
+    # feature and the session has not written since (a write refreshes the lease and clears
+    # the stamp), so the first phase's exit artifacts are drive's to produce.
+    if main_writer.stamped_for_drive(ledger.project_root(), ref.session if ref else None,
+                                     feature):
+        return 0
     phase_spec = phases.get_phase_spec(config, phase) or {}
-    missing = _unsatisfied_exit_artifacts(phase_spec, feature)
-    if missing:
-        reason = (f"[prusik-gate] Phase '{phase}' has unsatisfied exit artifacts:\n  - "
-                  + "\n  - ".join(missing)
-                  + "\nProduce the artifact(s) or run /sprint-advance if you mean to move on.")
-        # Stop hook: exit 2 + JSON on stdout per hook spec to block session end
-        print(json.dumps({"decision": "block", "reason": reason}))
-        return 2
-    return 0
+    # One pass: the evidence validator spawns git, so the items feed both the message and
+    # `_in_flight` rather than re-running the check.
+    items = _unsatisfied_exit_items(phase_spec, feature)
+    missing = [f"{p} ({r})" for p, r in items]
+    record = ledger.project_root() / ".sprint" / _STOP_REPORTED_FILE
+    if not missing:
+        record.unlink(missing_ok=True)
+        return 0
+    # fb-0fbea010311c: a turn spent waiting on the reviewer that owns every missing artifact is
+    # not a turn to remind about. Computed only on this blocking path.
+    if _in_flight(feature, items):
+        return 0
+    # fb-6e133097e7b1: remind once per state of the phase's exit artifacts. A stop that finds the
+    # same state already reported (typically a turn spent waiting on a background reviewer) passes;
+    # the phase advance still refuses until the artifacts are satisfied.
+    key = _artifact_state_key(phase_spec, phase, feature, missing)
+    try:
+        if json.loads(record.read_text()).get("key") == key:
+            return 0
+    except (OSError, ValueError, AttributeError):
+        pass  # no readable record: not yet reported
+    reason = (f"[prusik-gate] Phase '{phase}' has unsatisfied exit artifacts:\n  - "
+              + "\n  - ".join(missing)
+              + "\nProduce the artifact(s) or run /sprint-advance if you mean to move on.")
+    try:
+        record.write_text(json.dumps({"key": key}))
+    except OSError:
+        pass  # the reminder still lands; the next stop simply reminds again
+    # Stop hook: exit 2 + JSON on stdout per hook spec to block session end
+    print(json.dumps({"decision": "block", "reason": reason}))
+    return 2
+
+
+_STOP_REPORTED_FILE = "stop-reported.json"
+
+
+def _evidence_phase(name: str) -> str:
+    """`regression.evidence.json` -> `regression`: the phase whose `<phase>.txt` verdict it pairs
+    with. The one pairing rule, shared by `_evidence_unsatisfied` and `_artifact_owner`."""
+    return name.split(".evidence.json")[0]
+
+
+def _artifact_owner(path: str) -> str | None:
+    """The reviewer role that produces this exit artifact: the owner of the verdict itself, or
+    of the verdict an `.evidence.json` pairs with; None for any other file."""
+    name = Path(path).name
+    if name.endswith(".evidence.json"):
+        name = f"{_evidence_phase(name)}.txt"
+    entry = _APPROVAL_SOURCE.get(name)
+    return entry[0] if entry else None
+
+
+def _in_flight(feature: str | None, items: list[tuple[str, str]]) -> bool:
+    """True when every missing exit artifact is owned by a reviewer whose spawn (a
+    `tier_resolved` naming it) was recorded since the phase was entered and whose report has
+    not landed since. The reviewer is working; the artifact is not overdue."""
+    if not feature or not items:
+        return False
+    if any(_artifact_owner(p) is None for p, _ in items):
+        return False
+    from datetime import datetime
+
+    def epoch(ts) -> float | None:
+        try:
+            return datetime.fromisoformat(ts).timestamp()
+        except (TypeError, ValueError):
+            return None
+
+    try:
+        records = ledger.read_all()
+    except (OSError, ValueError):
+        return False
+    entries = [e for r in records
+               if r.get("event") in ("sprint_started", "phase_advance", "phase_rewind")
+               and r.get("feature") == feature
+               and (e := epoch(r.get("ts"))) is not None]
+    if not entries:
+        return False
+    entry = max(entries)
+    root = ledger.project_root()
+    for path, _ in items:
+        owner = _artifact_owner(path)
+        spawns = [e for r in records
+                  if r.get("event") == "tier_resolved" and r.get("feature") == feature
+                  and owner in (r.get("roles") or {})
+                  and (e := epoch(r.get("ts"))) is not None and e >= entry]
+        if not spawns:
+            return False
+        try:
+            if (root / path).stat().st_mtime >= max(spawns):
+                return False  # the report landed after the spawn
+        except OSError:
+            pass  # absent: still awaited
+    return True
+
+
+def _artifact_state_key(phase_spec: dict, phase: str, feature: str | None,
+                        missing: list[str]) -> str:
+    """A digest of what a stop reminder reports: the feature, the phase, what is missing and the
+    bytes (or absence) of every exit artifact the phase declares."""
+    import hashlib
+    root = ledger.project_root()
+    h = hashlib.sha256(json.dumps([feature, phase, sorted(missing)]).encode())
+    for artifact in _exit_list(phase_spec):
+        path = phases.resolve_path(artifact["path"], feature=feature)
+        h.update(b"\0" + str(path).encode() + b"\0")
+        try:
+            h.update(hashlib.sha256((root / path).read_bytes()).digest())
+        except OSError:
+            h.update(b"absent")
+    return h.hexdigest()
 
 
 # ============================================================
@@ -1685,13 +1913,9 @@ def _bash_succeeded(payload: dict, tool_response) -> bool | None:
 
 
 def post_tool(args=None) -> int:
-    """PostToolUse hook — convergence-stall detector for Bash retries.
-
-    Returns additionalContext via hookSpecificOutput when N=3 consecutive
-    identical fingerprints for the same command-shape are observed within
-    the current sprint. The agent's next turn sees the systemMessage; role
-    specs teach the response pattern (FAIL out, do not retry).
-    """
+    """PostToolUse / PostToolUseFailure hook for Bash: the observed-writes report (what this call changed in the
+    shared tree, fb-aa7a6121fcee) and the convergence-stall detector for Bash retries. At
+    most one JSON object is printed, through the platform adapter."""
     payload = _read_stdin_json()
     tool_name = payload.get("tool_name", "")
     if tool_name != "Bash":
@@ -1700,19 +1924,40 @@ def post_tool(args=None) -> int:
     config = phases.load_sprint_config()
     if not config:
         return 0
-    state = phases.current_sprint_state()
+    from prusik.platform_adapter import get_adapter
+    adapter = get_adapter()
+    event = adapter.parse_event(payload)
+    try:
+        observed = _observed_post(event, config) if event is not None else None
+    except Exception as exc:  # noqa: BLE001 — the hook must still report, never crash
+        observed = _observed_fail_text(f"{type(exc).__name__}: {exc}"[:200], True)
+        _observed_failed("post", f"{type(exc).__name__}: {exc}", event)
+    # PostToolUseFailure (a non-zero exit, DEV-005) runs the observed-writes check only; the
+    # convergence-stall detector keeps reading successful calls, as before.
+    event_name = ("PostToolUseFailure" if payload.get("hook_event_name") == "PostToolUseFailure"
+                  else "PostToolUse")
+    convergence = (None if event_name == "PostToolUseFailure"
+                   else _convergence_message(payload, phases.current_sprint_state()))
+    msgs = [m for m in (observed, convergence) if m]
+    return adapter.post_tool_context(msgs, event_name)
+
+
+def _convergence_message(payload: dict, state: dict | None) -> str | None:
+    """Convergence-stall detector for Bash retries: the message once N=3 consecutive
+    identical fingerprints for the same command-shape are observed within the current
+    sprint, else None. Role specs teach the response pattern (FAIL out, do not retry)."""
     if not state:
-        return 0
+        return None
 
     tool_input = payload.get("tool_input", {})
     tool_response = payload.get("tool_response", {})
     cmd = tool_input.get("command", "")
     if not cmd.strip():
-        return 0
+        return None
 
     token = _command_token(cmd)
     if token in _CONVERGENCE_SKIP_COMMANDS:
-        return 0
+        return None
 
     shape = _normalize_command_shape(cmd)
 
@@ -1738,7 +1983,7 @@ def post_tool(args=None) -> int:
         output = tool_response
     if len(output.strip()) < 80:
         _save_convergence_state(wstate)   # persist the activity, then skip trivial output
-        return 0
+        return None
 
     fp = _fingerprint_output(output)
     watches = wstate.setdefault("watches", {})
@@ -1751,7 +1996,7 @@ def post_tool(args=None) -> int:
         if entry["fingerprints"]:
             entry["fingerprints"] = []
         _save_convergence_state(wstate)
-        return 0
+        return None
 
     fps: list[str] = entry["fingerprints"]
     fps.append(fp)
@@ -1787,13 +2032,346 @@ def post_tool(args=None) -> int:
             f"verbatim. If you are the integrator or a builder, halt and "
             f"surface the stall — operator intervention is required."
         )
-        print(json.dumps({
-            "hookSpecificOutput": {
-                "hookEventName": "PostToolUse",
-                "additionalContext": msg,
-            }
-        }))
-    return 0
+        return msg
+    return None
+
+
+# ---- observed writes (fb-aa7a6121fcee, fb-c1d2d8dcabac, fb-16c859a406b9) -----------------
+# The pre-tool reader judges a command's TEXT; these read the tree STATE before and after
+# each allowed Bash call (`prusik.observed_writes`), report what changed that the phase may
+# not write or that landed under another session's live lease, and refuse leaving a phase
+# while a path changed since the phase began is outside its writable set.
+
+# Where the observed-writes state lives. Read here without importing observed_writes, so a
+# call with no reason to check costs nothing; observed_writes reads the same constant.
+_OBSERVED_DIR = (".sprint", "observed-writes")
+# The pending key of a call whose payload carried no tool-use id (pre and post must agree).
+_NO_CALL_ID = "no-tool-use-id"
+_PHASE_ENTRY_EVENTS = ("sprint_started", "phase_advance", "phase_rewind")
+_OBSERVED_PREFIX = "[prusik-observed-write]"
+_OBSERVED_MAX_LINES = 20
+# The phase that may not write a path also refuses the commands that revert it, so the
+# remedy says who runs them.
+_OBSERVED_REVERT_NOTE = ("Where the gate refuses those commands in this phase, the operator "
+                         "runs them outside the session.")
+
+
+def _observed_reasons(event) -> dict | None:
+    """Why this call's writes are checked, or None: there is no sprint and no other session
+    holds the live single-writer lease. The ONE definition of "when the check runs", used
+    by pre and post."""
+    from prusik import main_writer
+    root = ledger.project_root()
+    state = phases.current_sprint_state(root) or {}
+    holder = main_writer.foreign_holder(root, getattr(event, "session", None))
+    if not state and holder is None:
+        return None
+    return {"sprint": bool(state), "phase": state.get("phase"),
+            "feature": state.get("feature"),
+            "holder": ({"session": holder.get("session"), "feature": holder.get("feature"),
+                        "phase": holder.get("phase")} if holder else None)}
+
+
+def _observed_failed(stage: str, reason: str, event=None, ctx: dict | None = None,
+                     **extra) -> None:
+    """`observed_write_check_failed`, best effort: the ledger itself may be the fault."""
+    fields = {"stage": stage, "reason": reason[:300],
+              "feature": (ctx or {}).get("feature"), "phase": (ctx or {}).get("phase"),
+              "session": getattr(event, "session", None),
+              "call_id": getattr(event, "call_id", None), **extra}
+    try:
+        ledger.append("observed_write_check_failed",
+                      **{k: v for k, v in fields.items() if v is not None})
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _observed_pre(event) -> None:
+    """Record the tree before an allowed Bash call, for `_observed_post` to pair with.
+    Never raises: a failure here surfaces as "could not run" on the post side."""
+    try:
+        reasons = _observed_reasons(event)
+        if reasons is None:
+            return
+        root = ledger.project_root()
+        config = phases.load_sprint_config(root)
+        if not config:
+            return
+        from datetime import datetime, timezone
+        from prusik import observed_writes as ow
+        base = {"session": event.session, "call_id": event.call_id,
+                "ts": datetime.now(timezone.utc).isoformat()}
+        if not event.call_id:
+            reason = "no tool-use id in the hook payload"
+            ow.write_pending(root, ow.pending_key(event.session, _NO_CALL_ID),
+                             {**base, "error": reason})
+            _observed_failed("pre", reason, event, reasons)
+            return
+        try:
+            cache = ow.load_cache(root)
+            snap = ow.snapshot(root, cache, deadline_s=ow.HOOK_SNAPSHOT_DEADLINE_S,
+                               config=config, feature=reasons["feature"])
+            if snap != cache:
+                ow.save_cache(root, snap)      # hashes computed here are not paid again
+            record = {**base, "snapshot": snap, "phase": reasons["phase"],
+                      "feature": reasons["feature"], "sprint": reasons["sprint"],
+                      "holder": reasons["holder"]}
+        except ow.TreeUnreadable as exc:
+            record = {**base, "error": str(exc)}
+            _observed_failed("pre", str(exc), event, reasons)
+        ow.write_pending(root, ow.pending_key(event.session, event.call_id), record)
+    except Exception as exc:  # noqa: BLE001 — never turn an allowed call into a crash
+        _observed_failed("pre", f"{type(exc).__name__}: {exc}", event)
+
+
+def _observed_pending_present(root: Path) -> bool:
+    try:
+        with os.scandir(root.joinpath(*_OBSERVED_DIR, "pending")) as it:
+            return any(e.name.endswith(".json") for e in it)
+    except OSError:
+        return False
+
+
+def _observed_lines(paths: list[str]) -> str:
+    shown = [f"  - {p}" for p in paths[:_OBSERVED_MAX_LINES]]
+    if len(paths) > _OBSERVED_MAX_LINES:
+        shown.append(f"  … +{len(paths) - _OBSERVED_MAX_LINES} more")
+    return "\n".join(shown)
+
+
+def _observed_fail_text(reason: str, sprint: bool) -> str:
+    tail = ("leaving the phase re-checks the tree against the phase-entry baseline."
+            if sprint else "the next checked call reports any unpaired call's changes.")
+    return (f"{_OBSERVED_PREFIX} the change check could not run for this call: {reason}. "
+            f"Its writes, if any, were not checked here; {tail}")
+
+
+def _observed_judge(ow, root: Path, config: dict, rec: dict, after: dict, event,
+                    orphan_key: str | None = None) -> list[str]:
+    """Diff a pending record's snapshot against `after`, judged by the record's own phase
+    and lease holder; ledger and return the report lines. Raises TreeUnreadable."""
+    feature, phase = rec.get("feature"), rec.get("phase")
+    paths = ow.changed(rec["snapshot"], after, root, config, feature)
+    unwritable: list[str] = []
+    if paths and rec.get("sprint") and phase:
+        unwritable = [p for p in paths
+                      if not phases.is_path_writable(p, config, phase, feature, root)[0]]
+        if unwritable:
+            base, _ = ow.load_baseline(root, feature, phase, None)
+            if base is not None:
+                same = ow.matches_baseline(unwritable, after, base)
+                unwritable = [p for p in unwritable if p not in same]
+    holder = rec.get("holder") or None
+    lease = paths if holder else []
+    if not unwritable and not lease:
+        return []
+    hid = str(holder.get("session") or "?") if holder else ""
+    ledger.append("observed_write_reported", feature=feature, phase=phase,
+                  session=rec.get("session"), call_id=rec.get("call_id"),
+                  paths=paths[:50], unwritable=unwritable[:50], holder=hid or None,
+                  orphan=orphan_key is not None)
+    out = []
+    if orphan_key is not None:
+        head = (f"{_OBSERVED_PREFIX} the check for an earlier call (session "
+                f"{str(rec.get('session') or '?')[:12]}…, call {rec.get('call_id') or '?'}, "
+                f"started {rec.get('ts') or '?'}) never completed; since it began, ")
+        if unwritable:
+            out.append(f"{head}{len(unwritable)} path(s) changed that phase '{phase}' may not "
+                       f"write:\n{_observed_lines(unwritable)}\nLater calls' writes may be "
+                       f"included.")
+        if lease:
+            out.append(f"{head}{len(lease)} path(s) were written under session {hid[:12]}…'s "
+                       f"lease:\n{_observed_lines(lease)}\nLater calls' writes may be "
+                       f"included.")
+        return out
+    if unwritable:
+        out.append(f"{_OBSERVED_PREFIX} this Bash call changed {len(unwritable)} path(s) phase "
+                   f"'{phase}' may not write:\n{_observed_lines(unwritable)}\nThey are left on "
+                   f"disk; leaving the phase is refused until each is reverted (tracked: git "
+                   f"checkout -- <path>; new: delete it). {_OBSERVED_REVERT_NOTE}")
+    if lease:
+        out.append(f"{_OBSERVED_PREFIX} this Bash call changed {len(lease)} shared-tree "
+                   f"path(s) while session {hid[:12]}… holds the single-writer lease:\n"
+                   f"{_observed_lines(lease)}")
+    return out
+
+
+def _observed_orphans(ow, root: Path, config: dict, after: dict | None, event,
+                      reasons: dict) -> list[str]:
+    """Report every pending record whose post check never ran (decision 14). Each one
+    popped is reported or ledgered; none is dropped silently."""
+    orphans = ow.pop_orphans(root, ow.ORPHAN_AFTER_S)
+    if not orphans:
+        return []
+    out: list[str] = []
+    unreadable = None
+    if after is None:
+        try:
+            after = ow.snapshot(root, ow.load_cache(root),
+                                deadline_s=ow.HOOK_SNAPSHOT_DEADLINE_S, config=config,
+                                feature=reasons.get("feature"))
+        except ow.TreeUnreadable as exc:
+            unreadable = str(exc)
+    for key, rec in orphans:
+        who = (f"session {str(rec.get('session') or '?')[:12]}…, call "
+               f"{rec.get('call_id') or '?'}, started {rec.get('ts') or '?'}")
+        ctx = {"feature": rec.get("feature"), "phase": rec.get("phase")}
+        problem = rec.get("error") or unreadable
+        if problem is None and not isinstance(rec.get("snapshot"), dict):
+            problem = "pending snapshot unreadable"
+        if problem is None and after is not None:
+            try:
+                out += _observed_judge(ow, root, config, rec, after, event, orphan_key=key)
+            except ow.TreeUnreadable as exc:
+                problem = str(exc)
+        _observed_failed("orphan", problem or "post check never ran", event, ctx,
+                         orphan=key)
+        if problem is not None:
+            out.append(f"{_OBSERVED_PREFIX} the check for an earlier call ({who}) never "
+                       f"completed, and its changes could not be checked: {problem}.")
+    return out
+
+
+def _observed_post(event, config) -> str | None:
+    """Pair this call's pre-call snapshot, report what it changed, and reconcile orphans.
+    None when there is nothing to say."""
+    root = ledger.project_root()
+    reasons = _observed_reasons(event)
+    if reasons is None and not _observed_pending_present(root):
+        return None
+    from prusik import observed_writes as ow
+    key = ow.pending_key(event.session, event.call_id or _NO_CALL_ID)
+    rec = ow.pop_pending(root, key)
+    if rec is None and reasons is None:
+        return None
+    sprint = bool((rec if rec and "error" not in rec else reasons or {}).get("sprint"))
+    msgs: list[str] = []
+    after = None
+    if rec is None:
+        # No id and no pre-call marker: nothing was paired, and nothing claimed a check.
+        if event.call_id:
+            msgs.append(_observed_fail_text(
+                "no pre-call snapshot (the sprint or lease began during this call, or the "
+                "pre-tool hook did not finish)", sprint))
+            _observed_failed("post", "no_pre_snapshot", event, reasons)
+    elif "error" in rec or not isinstance(rec.get("snapshot"), dict):
+        why = rec.get("error") or "pending snapshot unreadable"
+        msgs.append(_observed_fail_text(why, sprint))
+        _observed_failed("post", why, event, reasons)
+    else:
+        try:
+            after = ow.snapshot(root, rec["snapshot"], deadline_s=ow.HOOK_SNAPSHOT_DEADLINE_S,
+                                config=config, feature=rec.get("feature"))
+            msgs += _observed_judge(ow, root, config, rec, after, event)
+            if after != rec["snapshot"]:
+                ow.save_cache(root, after)
+        except ow.TreeUnreadable as exc:
+            after = None
+            msgs.append(_observed_fail_text(str(exc), sprint))
+            _observed_failed("post", str(exc), event, reasons)
+    if reasons is not None:
+        msgs += _observed_orphans(ow, root, config, after, event, reasons)
+    return "\n\n".join(msgs) or None
+
+
+def _phase_entry(feature: str | None) -> tuple[str | None, str | None]:
+    """(ts, phase entered) of the newest sprint_started / phase_advance / phase_rewind for
+    `feature`; (None, None) when there is none."""
+    for e in reversed(ledger.read_all()):
+        if e.get("event") in _PHASE_ENTRY_EVENTS and e.get("feature") == feature:
+            entered = "scoping" if e.get("event") == "sprint_started" else e.get("to_phase")
+            return e.get("ts"), entered
+    return None, None
+
+
+def _phase_entered_at(feature: str | None) -> str | None:
+    """The ts of the newest sprint_started / phase_advance / phase_rewind for `feature`."""
+    return _phase_entry(feature)[0]
+
+
+def _take_phase_baseline(feature: str, phase: str) -> None:
+    """Snapshot the tree as the phase-entry baseline, stamped with the entry event just
+    appended. Never raises: on failure no baseline is left, so the next advance from this
+    phase refuses once and takes one."""
+    from prusik import observed_writes as ow
+    root = ledger.project_root()
+    try:
+        ow.clear_baseline(root)
+        entered_at = _phase_entered_at(feature)
+        if entered_at is None:
+            raise RuntimeError("no phase-entry event for this feature in the ledger")
+        config = phases.load_sprint_config(root) or {}
+        snap = ow.snapshot(root, ow.load_cache(root), deadline_s=None, config=config,
+                           feature=feature)
+        ow.write_baseline(root, feature, phase, entered_at, snap)
+        ow.save_cache(root, snap)
+    except Exception as exc:  # noqa: BLE001 — a failed baseline refuses the next advance
+        reason = f"{type(exc).__name__}: {exc}"
+        print(f"[prusik-gate] (observed writes: the phase-entry baseline for '{phase}' was "
+              f"not taken: {reason}; the next advance from it refuses once and takes one)",
+              file=sys.stderr)
+        _observed_failed("baseline", reason, None, {"feature": feature, "phase": phase})
+
+
+def _observed_advance_block(config: dict, current: str, target_phase: str,
+                            feature: str) -> int | None:
+    """rc 2 when a path changed since `current` began that `current` may not write (or the
+    baseline is missing, corrupt or stale, or the tree is unreadable); None to proceed."""
+    from prusik import observed_writes as ow
+    root = ledger.project_root()
+    entered_at, entered = _phase_entry(feature)
+
+    def refuse(**why) -> int:
+        ledger.append("advance_blocked", from_phase=current, to_phase=target_phase,
+                      feature=feature, gate_class=gate_class.OBSERVED_WRITE, **why)
+        return 2
+
+    if entered_at is None or entered != current:
+        # sprint-start and advance append an entry event for every phase they set. Without
+        # one for `current`, state.json was set by hand, so this phase has no known start to
+        # compare with. Recorded, not silent.
+        _observed_failed("baseline", f"no phase-entry event for '{current}' in the ledger",
+                         None, {"feature": feature, "phase": current})
+        return None
+    base, why = ow.load_baseline(root, feature, current, entered_at)
+    if base is None:
+        try:
+            snap = ow.snapshot(root, ow.load_cache(root), deadline_s=None, config=config,
+                               feature=feature)
+            ow.write_baseline(root, feature, current, entered_at, snap)
+            ow.save_cache(root, snap)
+        except (ow.TreeUnreadable, OSError) as exc:
+            print(f"[prusik-gate] BLOCKED leaving '{current}': the phase-entry baseline is "
+                  f"{why} and a new one could not be taken: {exc}", file=sys.stderr)
+            return refuse(reason=f"baseline {why}; retake failed: {exc}"[:300])
+        ledger.append("phase_baseline_retaken", feature=feature, phase=current, reason=why)
+        print(f"[prusik-gate] BLOCKED leaving '{current}': its phase-entry baseline was {why}, "
+              f"so it was just taken; re-run the advance. Writes earlier in this phase were "
+              f"checked only per call (`observed_write_reported` events in the ledger).",
+              file=sys.stderr)
+        return refuse(reason=f"phase-entry baseline {why}")
+    try:
+        now = ow.snapshot(root, ow.load_cache(root), deadline_s=None, config=config,
+                          feature=feature)
+        moved = ow.changed(base, now, root, config, feature)
+    except ow.TreeUnreadable as exc:
+        print(f"[prusik-gate] BLOCKED leaving '{current}': the tree could not be checked "
+              f"against the phase-entry baseline: {exc}", file=sys.stderr)
+        return refuse(reason=f"tree unreadable: {exc}"[:300])
+    # `changed` against the baseline already leaves out every path that matches it.
+    bad = [p for p in moved
+           if not phases.is_path_writable(p, config, current, feature, root)[0]]
+    if not bad:
+        return None
+    print(f"[prusik-gate] BLOCKED leaving '{current}': {len(bad)} path(s) changed since the "
+          f"phase began that '{current}' may not write:", file=sys.stderr)
+    for p in bad:
+        print(f"  - {p}", file=sys.stderr)
+    print("  → revert each (tracked: git checkout -- <path>; new: delete it).\n"
+          "  → to keep an intended change, move it aside (git stash push -- <path>, or move "
+          "it out of the repo), advance, and restore it in a phase that may write it.\n"
+          f"  → {_OBSERVED_REVERT_NOTE}", file=sys.stderr)
+    return refuse(paths=bad[:50])
 
 
 def session_start(args=None) -> int:
@@ -1808,11 +2386,21 @@ def session_start(args=None) -> int:
         feature = state.get("feature")
         phase = state.get("phase")
         ctx = f"[prusik] Active sprint '{feature}' in phase '{phase}'. Run /sprint-status for details."
+        # fb-d50f2764de21: a drive stop is picked up by a fresh session, so name it here.
+        try:
+            rel = f"reports/{feature}/drive-escalation.json"
+            esc = json.loads((ledger.project_root() / rel).read_text(encoding="utf-8"))
+            if isinstance(esc, dict) and esc.get("kind"):
+                ctx += (f"\n[prusik] drive stopped: {esc['kind']} in {esc.get('phase')} — "
+                        f"read {rel} (next, resume).")
+        except Exception:  # noqa: BLE001 — absent or unreadable: the hook must never fail
+            pass
     # fb-392958c3076a: name the feedback channel on the one prusik surface the agent always
     # reads — a harness insight/bug/friction otherwise gets parked where prusik can't see it.
-    ctx += ("\n[prusik] Bug, friction, or idea about prusik itself? File it (rides to the "
-            "maintainers): `prusik feedback \"<one line>\" --kind bug|friction|request "
-            "--detail \"<what happened>\"`")
+    # fb-3f863869d9bb: say where the finding goes; nothing is transmitted on its own.
+    ctx += ("\n[prusik] Bug, friction, or idea about prusik itself? File it: `prusik "
+            "feedback \"<one line>\" --kind bug|friction|request --detail \"<what "
+            "happened>\"` (saved in this repo; `prusik report --export` shares it)")
     # v0.86.0 — surface engine↔template skew at session start so a restart-needed
     # state is impossible to miss (CC can't be force-restarted; this makes it loud).
     try:
@@ -2098,6 +2686,16 @@ def sprint_start(args) -> int:
             ledger.append("trivial_lane_rejected", feature=feature, brief_type=btype)
             return 2
 
+    # The pin (fb-f381d16021db): the entrypoint lets sprint-start through only when the
+    # engine is AHEAD of the pin, so it can move the pin itself. Last of the refusals, because
+    # the sync writes the template surface: sync, re-check, and refuse with the entrypoint's
+    # own message if the pin still mismatches (opted out of auto-refresh, or the sync failed).
+    from prusik import refresh as _refresh
+    if not _refresh.sync_pin(root, config):
+        ledger.append("sprint_start_blocked", feature=feature, unmet=["pin_mismatch"],
+                      gate_class=gate_class.SPRINT_START_GATE)
+        return 2
+
     # Every refusal is above this line; everything below changes state.
     if _discard is not None:
         if _paused:
@@ -2139,36 +2737,37 @@ def sprint_start(args) -> int:
         state["lane"] = "trivial"
 
     phases.set_sprint_state(state)
+    # fb-ff93b3641749: the pre-tool refresh recorded the state from before this command ran, so
+    # the holder's lease names no feature; stamp it so `prusik drive <feature>` can take over.
+    from prusik import main_writer as _mw
+    from prusik.platform_adapter import get_adapter as _get_adapter
+    if _mw.stamp_for_drive(root, _get_adapter().current_session_id(), feature,
+                           state["phase"]):
+        ledger.append("writer_lease_stamped", feature=feature)
     # fb-cda76f07f7e8: baseline the map's section hashes so sprint-complete
     # can flag sections that reference touched files yet never changed.
     from prusik import map_check as _mc
     _mc.snapshot(root)
     ledger.append("sprint_started", feature=feature, cleaned_worktrees=cleaned,
                   lane=state.get("lane", "standard"))
+    _take_phase_baseline(feature, "scoping")   # after the entry event that stamps it
     clear_briefing(feature)   # fb-1e3ecda9d011: a later re-brief opens a fresh window
 
-    # Charter freshness — ADVISORY, never blocks (a stale vision is a smell, not a
-    # defect; blocking a sprint because the human hasn't revisited the north-star
-    # would be user-hostile). A WHAT-layer that ossifies while features ship
-    # enforces a fiction, so warn once the charter has gone untouched for many
-    # completed sprints. Dormant without a charter.
-    _cf = (config.get("charter_freshness") or {})
-    if _cf.get("enabled", True):
-        from prusik import product_fit as _pf
-        _w = _pf.freshness_warning(root, int(_cf.get("max_sprints_stale", 8)))
-        if _w:
-            ledger.append("charter_freshness_fired", feature=feature, reason=_w)
-            print(f"[prusik-gate] ⚠ {_w}")
     print(f"[prusik-gate] Sprint started: {feature}"
           + ("  [TRIVIAL LANE]" if state.get("lane") == "trivial" else ""))
     print("Phase: scoping")
     if state.get("lane") == "trivial":
         print(f"Trivial lane: write design/{feature}/trivial.md "
               f"(## Change + ## How verified), then /sprint-advance solo_execute "
-              f"(skips scope-critic/triage/plan-critic). Reviewing gate UNCHANGED.")
+              f"(skips scope-critic/triage/plan-critic). Create the solo worktree with "
+              f"`prusik gate worktree-add --feature {feature} --role solo` and implement "
+              f"there. Reviewing gate UNCHANGED.")
     else:
         print(f"Next: run scoping role (reads briefs/{feature}.md + design/map.md),"
               f" produce design/{feature}/scope.md, then /sprint-advance triage.")
+    size_line = _session_size_line(feature, "scoping")
+    if size_line is not None:
+        print(size_line)
     return 0
 
 
@@ -2188,6 +2787,7 @@ def _red_baseline_exists(root: Path, feature: str, cid: str, vc: str) -> bool:
     lf = root / ".sprint" / "ledger.jsonl"
     if not lf.exists():
         return False
+    want_junit = _criterion_junit(root, feature, cid)
     for line in lf.read_text().splitlines():
         if not line.strip():
             continue
@@ -2197,21 +2797,218 @@ def _red_baseline_exists(root: Path, feature: str, cid: str, vc: str) -> bool:
             continue
         if (e.get("event") == "criterion_red_baseline"
                 and e.get("feature") == feature and e.get("id") == cid
-                and e.get("verify_command") == vc):
+                and e.get("verify_command") == vc
+                and e.get("junit") == want_junit):
             return True
     return False
+
+
+def missing_red_baselines(root: Path, feature: str) -> list[str]:
+    """Ids of the feature's local prove_red criteria that have no captured RED
+    baseline for their current verify — the one source of truth drive's building
+    step, its solo hand-off, and the building/solo_execute exit check all read."""
+    from prusik import schema
+    path = schema.criteria_path_for_brief(root / "briefs" / f"{feature}.md")
+    if not path.exists():
+        return []
+    return [str(c.get("id")) for c in schema.load_criteria(path)
+            if c.get("prove_red") and str(c.get("verify_in", "")).lower() != "ci"
+            and c.get("verify_command")
+            and not _red_baseline_exists(root, feature, str(c.get("id")),
+                                         c.get("verify_command", ""))]
+
+
+def _criterion_junit(root: Path, feature: str, cid: str) -> str | None:
+    """The `junit:` glob a criterion declares, or None (no file / no criterion /
+    no field) — which keeps today's behavior for every non-junit criterion."""
+    from prusik import schema
+    path = schema.criteria_path_for_brief(root / "briefs" / f"{feature}.md")
+    if not path.exists():
+        return None
+    try:
+        for c in schema.load_criteria(path):
+            if c.get("id") == cid:
+                return c.get("junit") or None
+    except (OSError, AttributeError) as e:
+        # Fail closed + loud: a criteria file we cannot read must not silently
+        # fall back to the stdout-count path.
+        raise ValueError(f"cannot read criterion {cid!r} from {path}: {e}") from e
+    return None
+
+
+def _ev_run_start() -> int:
+    from prusik import evidence as _ev
+    return _ev.run_start()
+
+
+_PYTEST_NAMES = frozenset(("pytest", "py.test"))
+_PYTHON_NAME = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
+_RUNNER_NAMES = frozenset(("uv", "poetry", "pipenv", "pdm", "hatch"))
+# pytest's exit codes that carry no verdict on the tests: 3 internal error, 4 usage error
+# (a named test path that does not exist), 5 no tests collected.
+_PYTEST_NO_VERDICT = frozenset((3, 4, 5))
+
+
+def _argv_runs_pytest(argv: list[str]) -> bool:
+    """`pytest`, `py.test` or `python* -m pytest`, directly or past a `<runner> run` prefix.
+    A runner's own flags are not parsed: any later word that starts a pytest command counts,
+    which can only read a non-pytest command as pytest, the direction that withholds a
+    baseline."""
+    if not argv:
+        return False
+    name = os.path.basename(argv[0])
+    if name in _PYTEST_NAMES:
+        return True
+    if _PYTHON_NAME.match(name):
+        rest = argv[1:]
+        return any(w == "-mpytest" or (w == "-m" and rest[i + 1:i + 2] == ["pytest"])
+                   for i, w in enumerate(rest))
+    if name in _RUNNER_NAMES and "run" in argv[1:]:
+        tail = argv[argv.index("run", 1) + 1:]
+        return any(_argv_runs_pytest(tail[i:]) for i in range(len(tail)))
+    return False
+
+
+def _runs_pytest(verify_command: str) -> bool:
+    """A verify runs pytest when any command it runs does (`_argv_runs_pytest`). A command
+    line the reader cannot parse counts as pytest: that only withholds a baseline."""
+    try:
+        return any(_argv_runs_pytest(argv) for argv, _ in _commands(verify_command))
+    except (RecursionError, ValueError):
+        return True
+
+
+class _ForkPointRefused(Exception):
+    """The fork-point tree cannot be built honestly; prove-red refuses (rc 2)."""
+
+
+def _feature_worktrees(root: Path, feature: str) -> list[Path]:
+    """worktrees/<role> directories that are git worktrees on `sprint/<feature>-<role>`."""
+    import subprocess
+    from prusik import worktrees
+    wt_dir = root / "worktrees"
+    if not (root / ".git").exists() or not wt_dir.is_dir():
+        return []
+    found = []
+    for d in sorted(p for p in wt_dir.iterdir() if p.is_dir()):
+        if not worktrees.is_git_worktree_root(d):
+            continue
+        head = subprocess.run(["git", "-C", str(d), "rev-parse", "--abbrev-ref", "HEAD"],
+                              capture_output=True, text=True, check=False)
+        if head.returncode == 0 and \
+                head.stdout.strip() == worktrees.branch_name(feature, d.name):
+            found.append(d)
+    return found
+
+
+def _git_paths(d: Path, *args: str) -> list[str]:
+    import subprocess
+    p = subprocess.run(["git", "-C", str(d), *args, "-z"], capture_output=True, text=True,
+                       check=False)
+    if p.returncode != 0:
+        raise _ForkPointRefused(f"`git {' '.join(args)}` failed in worktrees/{d.name}: "
+                                f"{(p.stderr or '').strip()[:200]}")
+    return [x for x in p.stdout.split("\0") if x]
+
+
+def _fork_point_overlay(wts: list[Path]) -> tuple[str, dict[str, bytes | None]]:
+    """(the shared fork point, {test path: content, or None for deleted}) over every feature
+    worktree's committed, uncommitted and untracked test-file changes against that base.
+    Raises `_ForkPointRefused` for a missing base, differing bases, or two worktrees whose
+    copies of one test path differ."""
+    from prusik import worktrees
+    from prusik.consistency import UnmeasuredChangeSet
+    from prusik.testfiles import is_test_path
+    bases: dict[str, str] = {}
+    for d in wts:
+        try:
+            bases[d.name] = worktrees.recorded_base(d)
+        except UnmeasuredChangeSet as e:
+            raise _ForkPointRefused(str(e)) from e
+    if len(set(bases.values())) > 1:
+        raise _ForkPointRefused(
+            "the feature's worktrees fork from different commits ("
+            + ", ".join(f"worktrees/{n} at {b[:12]}" for n, b in sorted(bases.items()))
+            + "), so there is no one fork point to prove RED on. Re-create them from one "
+              "base with `prusik gate worktree-add`.")
+    base = next(iter(bases.values()))
+    overlay: dict[str, bytes | None] = {}
+    owner: dict[str, str] = {}
+    for d in wts:
+        changed = set(_git_paths(d, "diff", "--name-only", "--no-renames", base))
+        changed |= set(_git_paths(d, "ls-files", "--others", "--exclude-standard"))
+        for rel in sorted(r for r in changed if is_test_path(r, d)):
+            f = d / rel
+            content = f.read_bytes() if f.is_file() else None
+            if rel in overlay and overlay[rel] != content:
+                raise _ForkPointRefused(
+                    f"{rel} differs between worktrees/{owner[rel]} and worktrees/{d.name}; "
+                    f"the fork-point tree cannot hold both. Make the copies agree.")
+            overlay[rel] = content
+            owner[rel] = d.name
+    return base, overlay
+
+
+class _ForkPointTree:
+    """`with _ForkPointTree(root, feature, base, overlay) as view:` a temporary detached git
+    worktree at `base` with `overlay` applied. It is removed, and its registration pruned,
+    whatever happens."""
+
+    def __init__(self, root: Path, feature: str, base: str,
+                 overlay: dict[str, bytes | None]) -> None:
+        self.root, self.feature, self.base, self.overlay = root, feature, base, overlay
+        self.scratch: Path | None = None
+
+    def _git(self, *args: str):
+        import subprocess
+        return subprocess.run(["git", "-C", str(self.root), *args], capture_output=True,
+                              text=True, check=False)
+
+    def __enter__(self) -> Path:
+        import tempfile
+        self.scratch = Path(tempfile.mkdtemp(prefix=f"prusik-red-{self.feature}-"))
+        view = self.scratch / "view"
+        try:
+            add = self._git("worktree", "add", "--detach", str(view), self.base)
+            if add.returncode != 0:
+                raise _ForkPointRefused(f"could not build the fork-point tree at "
+                                        f"{self.base[:12]}: {(add.stderr or '').strip()[:200]}")
+            for rel, content in self.overlay.items():
+                target = view / rel
+                if content is None:
+                    if target.is_file() or target.is_symlink():
+                        target.unlink()
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(content)
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+        return view
+
+    def __exit__(self, *_exc) -> None:
+        import shutil
+        if self.scratch is None:
+            return
+        self._git("worktree", "remove", "--force", str(self.scratch / "view"))
+        shutil.rmtree(self.scratch, ignore_errors=True)
+        self._git("worktree", "prune")
+        self.scratch = None
 
 
 def prove_red(args) -> int:
     """`prusik gate prove-red --feature F [--id C]` — acceptance-TDD capture.
 
-    For each `prove_red` criterion, run its verify against the CURRENT (pre-change)
-    state and require it to be RED. A verify that PASSES here asserts nothing about
-    the change (vacuous-green — the failure mode that survives execution-evidence);
-    it is rejected until made load-bearing. A RED verify is recorded as the baseline
-    the sprint-complete gate then requires alongside GREEN. Run before implementing.
+    For each `prove_red` criterion, run its verify against the state WITHOUT the change and
+    require it to be RED. With feature worktrees that state is the fork point
+    (`worktrees.recorded_base`) overlaid with the sprint's changed test files, built in a
+    temporary detached worktree, so the sprint's new tests run against the code they were
+    written to change (fb-1a5daf111f19). Without one it is the project root. A verify that
+    PASSES there asserts nothing about the change and is rejected until made load-bearing.
+    A pytest verify that exits 3/4/5 (internal error, no such file, nothing collected), or a
+    fork-point run with no changed test file, is no verdict: no baseline. Run it after
+    writing the tests; the code changes may already be in the worktree.
     """
-    import subprocess
     from prusik import schema
     feature = args.feature
     root = ledger.project_root()
@@ -2229,26 +3026,107 @@ def prove_red(args) -> int:
         print(f"[prusik-gate] no local prove_red criteria for {feature!r}"
               + (f" (id={want_id!r})" if want_id else ""))
         return 0
+    try:
+        limits = {id(c): criterion_timeout(c) for c in targets}
+    except CriterionTimeoutInvalid as e:
+        print(f"[prusik-gate] {e}", file=sys.stderr)
+        return 2
+    wts = _feature_worktrees(root, feature)
+    if not wts:
+        print("[prusik-gate] prove-red runs at the project root (the feature has no "
+              "worktree yet).")
+        return _prove_red_in(root, root, feature, targets, limits, {"tree": "root"})
+    try:
+        base, overlay = _fork_point_overlay(wts)
+        tree = {"tree": "fork-point", "base": base, "test_files": sorted(overlay)}
+        if not overlay:
+            for entry in targets:
+                ledger.append("criterion_prove_red_no_verdict", feature=feature,
+                              id=entry.get("id"), verify_command=entry.get("verify_command"),
+                              reason="no changed test file", **tree)
+            print(f"[prusik-gate] ✗ no RED baseline captured: no feature worktree changed a "
+                  f"test file against the fork point {base[:12]}, so there is no sprint test "
+                  f"to prove RED. Write the tests in the worktree first.", file=sys.stderr)
+            return 1
+        print(f"[prusik-gate] prove-red runs on the fork point {base[:12]} with the sprint's "
+              f"{len(overlay)} changed test file(s): {', '.join(sorted(overlay))}")
+        with _ForkPointTree(root, feature, base, overlay) as view:
+            return _prove_red_in(root, view, feature, targets, limits, tree)
+    except _ForkPointRefused as e:
+        ledger.append("criterion_prove_red_refused", feature=feature, reason=str(e))
+        print(f"[prusik-gate] prove-red refused: {e}", file=sys.stderr)
+        return 2
+
+
+# The shell's own "cannot execute" (126) and "command not found" (127): the verify never ran.
+_SHELL_NO_VERDICT = frozenset((126, 127))
+
+
+def _prove_red_in(root: Path, run_dir: Path, feature: str, targets: list, limits: dict,
+                  tree: dict) -> int:
+    """Run each target's verify in `run_dir` and record RED / no verdict / not load-bearing.
+    `tree` names where it ran and goes on every record."""
+    import subprocess
+    env = None
+    if run_dir != root:
+        # The fork-point tree's own code is what the verify imports, never an editable
+        # install of the project root.
+        env = dict(os.environ)
+        env["PYTHONPATH"] = os.pathsep.join(
+            [str(run_dir), *([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])])
+    where = "on the fork point" if tree["tree"] == "fork-point" else "at the root"
     all_red = True
     for entry in targets:
         cid = entry.get("id")
         vc = entry.get("verify_command", "")
         expected = entry.get("expected_exit", 0)
+        junit = entry.get("junit") or None
+        since = _ev_run_start() if junit else 0
+        limit = limits[id(entry)]
         try:
-            proc = subprocess.run(["/bin/bash", "-c", vc], cwd=str(root),
-                                  capture_output=True, text=True,
-                                  timeout=_VERIFY_DEFAULT_TIMEOUT_SEC, check=False)
+            proc = subprocess.run(["/bin/bash", "-c", vc], cwd=str(run_dir),
+                                  capture_output=True, text=True, env=env,
+                                  timeout=limit, check=False)
             code = proc.returncode
-        except (subprocess.TimeoutExpired, OSError):
+        except subprocess.TimeoutExpired:
+            # A timeout is no verdict: the verify never finished, so it proves nothing
+            # about RED. Never captured as a baseline (fb-32d2fbb70859).
+            all_red = False
+            ledger.append("criterion_prove_red_timed_out", feature=feature, id=cid,
+                          verify_command=vc, timed_out=True, timeout_sec=limit)
+            print(f"[prusik-gate] ✗ {cid}: no RED baseline captured. {timeout_note(limit)}",
+                  file=sys.stderr)
+            continue
+        except OSError:
             code = -3
-        if code != expected:  # RED — the verify fails without the change
+        no_verdict = (code == -3 or code in _SHELL_NO_VERDICT
+                      or (code in _PYTEST_NO_VERDICT and _runs_pytest(vc)))
+        if code != expected and no_verdict:
+            all_red = False
+            ledger.append("criterion_prove_red_no_verdict", feature=feature, id=cid,
+                          verify_command=vc, exit_code=code,
+                          reason="the verify gave no verdict on the tests", **tree)
+            print(f"[prusik-gate] ✗ {cid}: no RED baseline captured {where}: exit {code} is "
+                  f"no verdict (the verify did not run its tests: a missing file, nothing "
+                  f"collected, an internal error, or a command not found there).",
+                  file=sys.stderr)
+        elif code != expected:  # RED — the verify fails without the change
+            jfields: dict = {}
+            if junit:
+                from prusik import evidence as _ev
+                jr = _ev.read_junit(junit, run_dir, since)
+                jfields = {"junit": junit, "junit_files": list(jr.files),
+                           "executed": jr.executed,
+                           "failed_tests": list(jr.failed_tests)}
+                if jr.error:
+                    jfields["junit_error"] = jr.error
             ledger.append("criterion_red_baseline", feature=feature, id=cid,
-                          verify_command=vc, exit_code=code)
-            print(f"[prusik-gate] ✓ {cid}: RED baseline captured (exit {code} ≠ "
+                          verify_command=vc, exit_code=code, **tree, **jfields)
+            print(f"[prusik-gate] ✓ {cid}: RED baseline captured {where} (exit {code} ≠ "
                   f"expected {expected}) — verify is load-bearing.")
         else:
             all_red = False
-            print(f"[prusik-gate] ✗ {cid}: verify PASSES without the change "
+            print(f"[prusik-gate] ✗ {cid}: verify PASSES without the change {where} "
                   f"(exit {code} == expected {expected}) — it asserts nothing / "
                   f"isn't load-bearing. Make it fail when the behavior is absent "
                   f"before capturing.", file=sys.stderr)
@@ -2271,6 +3149,16 @@ def _clean_worktrees(root) -> list[str]:
         if child.is_dir():
             _shutil.rmtree(child)
             cleaned.append(child.name)
+    if cleaned and (root / ".git").exists():
+        # rmtree leaves each git worktree registered, and the next `git worktree add` at
+        # that path then fails ("missing but already registered"). Prune drops only the
+        # registrations whose directory is gone.
+        import subprocess as _sp
+        r = _sp.run(["git", "-C", str(root), "worktree", "prune"], capture_output=True,
+                    text=True, check=False)
+        if r.returncode != 0:
+            print(f"[prusik-gate] git worktree prune failed (rc {r.returncode}): "
+                  f"{(r.stderr or r.stdout).strip()[:200]}")
     return cleaned
 
 
@@ -2284,6 +3172,33 @@ def _clean_worktrees(root) -> list[str]:
 # at the sprint-complete gate.
 
 _VERIFY_DEFAULT_TIMEOUT_SEC = 300
+
+
+class CriterionTimeoutInvalid(ValueError):
+    """A criterion's `timeout_sec` is not an int from 1 to 7200."""
+
+
+def criterion_timeout(entry: dict) -> int:
+    """The seconds a criterion's verify_command may run: its `timeout_sec`, else 300. The
+    ONE resolver for every runner (sprint-complete, prove-red, `criterion resolve`), so a
+    criterion that raises its limit gets it everywhere (fb-32d2fbb70859). An invalid value
+    raises `CriterionTimeoutInvalid` naming the criterion, never a silent default."""
+    from prusik import schema
+    value = entry.get("timeout_sec")
+    if value is None:
+        return _VERIFY_DEFAULT_TIMEOUT_SEC
+    why = schema.timeout_sec_error(value)
+    if why:
+        raise CriterionTimeoutInvalid(f"criterion {entry.get('id')!r}: {why}")
+    return int(value)
+
+
+def timeout_note(limit: int) -> str:
+    """How a timed-out verify reads: an instrument limit, not a red run."""
+    return (f"TIMEOUT: verify_command exceeded its {limit}s limit; the run was stopped, "
+            f"so this is no verdict on the code. Raise the criterion's `timeout_sec` "
+            f"(an int from 1 to 7200; default {_VERIFY_DEFAULT_TIMEOUT_SEC}) if it needs "
+            f"longer.")
 
 
 def _head_sha(root: Path) -> str:
@@ -2310,7 +3225,8 @@ def _run_success_criteria(feature: str, root: Path) -> tuple[bool, list[dict]]:
       - Run the script from project root with a per-criterion timeout.
       - Capture stdout+stderr to reports/<feature>/verify-<id>.txt.
       - exit_code != expected_exit → criterion FAILED.
-      - Timeout → criterion FAILED with explicit stderr marker.
+      - Timeout (`criterion_timeout`: the criterion's `timeout_sec`, else 300) → criterion
+        FAILED, recorded `timed_out: true`: an instrument limit, shown as TIMEOUT.
       - Ledger event `success_criterion_verified` emitted per criterion.
     """
     import subprocess
@@ -2356,6 +3272,9 @@ def _run_success_criteria(feature: str, root: Path) -> tuple[bool, list[dict]]:
                 "infra_down": [r["name"] for r in down],
             }]
 
+    # Every limit resolves before anything runs: an invalid `timeout_sec` refuses the whole
+    # run (CriterionTimeoutInvalid), never a silent fall back to the default.
+    limits = {id(c): criterion_timeout(c) for c in criteria if isinstance(c, dict)}
     results: list[dict] = []
     all_passed = True
     for entry in criteria:
@@ -2457,21 +3376,26 @@ def _run_success_criteria(feature: str, root: Path) -> tuple[bool, list[dict]]:
                           id=cid, passed=False, exit_code=-1, reason=why)
             continue
 
+        junit = (entry.get("junit") or None) if (
+            not ci_shaped and entry.get("kind") == "tests") else None
+        since = _ev_run_start() if junit else 0
+        limit = limits[id(entry)]
         try:
             proc = subprocess.run(
                 ["/bin/bash", "-c", vc] if not vc.startswith("/")
                     else [vc],
                 cwd=str(root),
                 capture_output=True, text=True,
-                timeout=_VERIFY_DEFAULT_TIMEOUT_SEC, check=False,
+                timeout=limit, check=False,
             )
             exit_code = proc.returncode
             out_text = (proc.stdout or "") + "\n--- stderr ---\n" + (proc.stderr or "")
             timed_out = False
         except subprocess.TimeoutExpired:
+            # An instrument limit, not a verdict: fails closed, recorded and shown as
+            # TIMEOUT, never as a red run (fb-32d2fbb70859).
             exit_code = -2
-            out_text = (f"[prusik-gate] verify_command exceeded "
-                        f"{_VERIFY_DEFAULT_TIMEOUT_SEC}s timeout\n"
+            out_text = (f"[prusik-gate] {timeout_note(limit)}\n"
                         f"verify_command: {vc}\n")
             timed_out = True
         except OSError as e:
@@ -2501,11 +3425,21 @@ def _run_success_criteria(feature: str, root: Path) -> tuple[bool, list[dict]]:
         # `prusik prove`. Local-only (a ci_verify status check has no such output).
         kind = entry.get("kind") or inferred_kind
         executed = None
+        jread = None
         if passed and kind and expected == 0 and not ci_shaped:
             from prusik import evidence as _ev
             min_exec = int(entry.get("min_executed", 1))
-            executed = _ev.executed_count(kind, out_text, vc)
-            proven, why = _ev.prove_verdict(kind, exit_code, executed, min_exec)
+            if junit:
+                jread = _ev.read_junit(junit, root, since)
+                executed = jread.executed
+                proven, why = _ev.junit_verdict(exit_code, jread, min_exec)
+            else:
+                executed = _ev.executed_count(kind, out_text, vc)
+                proven, why = _ev.prove_verdict(kind, exit_code, executed, min_exec)
+                if not proven and kind == "tests" and executed == 0:
+                    hint = _ev.junit_hint(vc)
+                    if hint:
+                        why = f"{why} {hint}"
             if inferred_kind and not entry.get("kind"):
                 # visibility: inference armed a criterion the adopter didn't opt in on
                 # (the fleet signal that criterion_evidence is no longer dormant).
@@ -2532,8 +3466,9 @@ def _run_success_criteria(feature: str, root: Path) -> tuple[bool, list[dict]]:
                              "baseline for this criterion+verify — an acceptance "
                              "test that was never red proves nothing. Run "
                              "`prusik gate prove-red --feature "
-                             f"{feature}` before implementing (the verify must FAIL "
-                             "without the change to be load-bearing).\n")
+                             f"{feature}` while the sprint's worktrees exist (it runs "
+                             "their changed tests on the fork point; the verify must "
+                             "FAIL without the change to be load-bearing).\n")
 
         out_path.write_text(out_text)
         if not passed:
@@ -2543,15 +3478,136 @@ def _run_success_criteria(feature: str, root: Path) -> tuple[bool, list[dict]]:
             "output_path": str(out_path.relative_to(root)),
             "verify_command": vc, "expected_exit": expected,
             "kind": kind, "executed": executed,
+            **({"timed_out": True, "timeout_sec": limit} if timed_out else {}),
         })
+        jextra = ({"junit": junit,
+                   "junit_files": len(jread.files) if jread else 0}
+                  if junit else {})
+        if timed_out:
+            jextra.update(timed_out=True, timeout_sec=limit,
+                          reason=timeout_note(limit))
         ledger.append("success_criterion_verified", feature=feature,
                       id=cid, passed=passed, exit_code=exit_code,
                       verify_command=vc, expected_exit=expected,
                       kind=kind, executed=executed,
                       verified_via=("ci" if ci_shaped else "local"),
-                      output_path=str(out_path.relative_to(root)))
+                      output_path=str(out_path.relative_to(root)), **jextra)
 
     return all_passed, results
+
+
+def _prune_base_refs(root: Path) -> None:
+    """Drop the fork-point refs of sprint branches that no longer exist."""
+    from prusik import worktrees as _wt
+    removed = _wt.prune_base_refs(root)
+    if removed:
+        ledger.append("worktree_base_refs_pruned", branches=removed)
+
+
+def changed_files(args) -> int:
+    """`prusik gate changed-files --feature F`: the builder change set every check judges,
+    one `worktrees/<role>/<path>` per line (fb-109c7034f558). Reviewers read this, never a
+    walk of the worktree that would list caches another reviewer's run wrote. Exit 2 when
+    a worktree's change set is unmeasured, naming why."""
+    from prusik import consistency as _cons
+    feature = args.feature
+    root = ledger.project_root()
+    state = phases.current_sprint_state(root) or {}
+    if state.get("feature") and state.get("feature") != feature:
+        print(f"[prusik-gate] the active sprint is {state.get('feature')!r}, not "
+              f"{feature!r}; worktrees/ holds its builders' work", file=sys.stderr)
+        return 2
+    try:
+        sets = _cons.worktree_change_sets(root)
+    except _cons.UnmeasuredChangeSet as e:
+        print(f"[prusik-gate] change set unmeasured: {e.reason}", file=sys.stderr)
+        return 2
+    for d, rels in sets:
+        for rel in rels:
+            print(f"worktrees/{d.name}/{rel}")
+    return 0
+
+
+def worktree_add(args) -> int:
+    """`prusik gate worktree-add --feature F --role R`: create `worktrees/<R>` on branch
+    `sprint/<F>-<R>` and record its fork point, through the same function drive uses
+    (prusik.worktrees.create). On an existing worktree it records a missing fork point,
+    refusing a branch already contained in HEAD."""
+    import re as _re
+    from prusik import consistency as _cons, worktrees as _wt
+    feature, role = args.feature, args.role
+    if not _re.fullmatch(r"[a-z0-9][a-z0-9-]*", role):
+        print(f"[prusik-gate] invalid role {role!r}: lowercase letters, digits and hyphens",
+              file=sys.stderr)
+        return 2
+    root = ledger.project_root()
+    try:
+        wt = _wt.create(root, feature, role)
+    except _wt.WorktreeError as e:
+        print(f"[prusik-gate] worktree-add refused: {e.reason}", file=sys.stderr)
+        for line in e.tail[-5:]:
+            print(f"  {line}", file=sys.stderr)
+        return 2
+    if _wt.is_git_worktree_root(wt):
+        try:
+            base = _wt.recorded_base(wt)
+        except _cons.UnmeasuredChangeSet as e:
+            print(f"[prusik-gate] worktree-add refused: {e.reason}", file=sys.stderr)
+            return 2
+        print(f"[prusik-gate] worktrees/{role}: fork point {base[:12]} recorded")
+    else:
+        print(f"[prusik-gate] worktrees/{role} is a partial mirror (no git worktree): its "
+              f"change set is every file written into it")
+    return 0
+
+
+def sprint_abandon(args) -> int:
+    """End the active sprint without completing it. A sprint stopped mid-phase otherwise
+    holds its phase's write rules and push denial over the checkout until it completes, and
+    the only other exit, `sprint-start --force-clean`, opens a new sprint whose phase
+    restricts writes too. Abandon clears the phase state and its open fix-round and releases
+    the writer lease, as sprint-complete does; it records `sprint_abandoned` (never
+    `sprint_complete`, so no completion metric counts it) and keeps the sprint's branches and
+    worktrees, so the built work can be reviewed or redone. Refused while a running drive
+    owns the sprint."""
+    import subprocess
+    from prusik import fix_round as _fr, main_writer as _mw, pause as _pause
+    feature = args.feature
+    reason = str(args.reason or "").strip()
+    root = ledger.project_root()
+    state = phases.current_sprint_state(root)
+    if not state or state.get("feature") != feature:
+        print(f"[prusik-gate] No active sprint for feature '{feature}' "
+              f"(current state: {state})", file=sys.stderr)
+        return 1
+    if not reason:
+        print("[prusik-gate] --reason is required: the ledger records why a sprint was "
+              "abandoned", file=sys.stderr)
+        return 2
+    if _mw.live_owner(root, feature, None):
+        print(f"[prusik-gate] a running `prusik drive {feature}` owns this sprint; stop it "
+              f"before abandoning", file=sys.stderr)
+        return 2
+    branches: list[str] = []
+    if (root / ".git").exists():
+        p = subprocess.run(["git", "-C", str(root), "for-each-ref", "--format=%(refname:short)",
+                            f"refs/heads/sprint/{feature}-*"],
+                           capture_output=True, text=True, check=False)
+        branches = sorted(b for b in p.stdout.split() if b) if p.returncode == 0 else []
+    phase = state.get("phase")
+    ledger.append("sprint_abandoned", feature=feature, phase=phase, reason=reason,
+                  branches=branches)
+    phases.clear_sprint_state(root)
+    _fr.reap(root, reason=f"sprint-abandon: {feature!r}")
+    if _pause.is_paused(root):
+        _pause.resume()
+    if _mw.release(root):
+        ledger.append("writer_lease_released", reason=f"sprint-abandon: {feature}")
+    _prune_base_refs(root)
+    print(f"[prusik-gate] Sprint abandoned: {feature} (was in {phase!r})")
+    for b in branches:
+        print(f"  kept branch {b}")
+    return 0
 
 
 def release_writer(args) -> int:
@@ -2624,7 +3680,12 @@ def sprint_complete(args) -> int:
     # sprint_complete. If any criterion FAILED, refuse the close. The
     # integrator writes reports/<feature>/integration-failure.txt naming
     # which criteria failed; operator must address or remove the criteria.
-    all_passed, verify_results = _run_success_criteria(feature, root)
+    try:
+        all_passed, verify_results = _run_success_criteria(feature, root)
+    except CriterionTimeoutInvalid as e:
+        print(f"[prusik-gate] {e}. Fix briefs/{feature}.criteria.yaml, then retry.",
+              file=sys.stderr)
+        return 2
     # v0.81.0 (field finding #16) — blocked-on-external criteria are DEFERRED, not failed:
     # surface them so the deferral is visible, never silently swallowed.
     blocked = [r for r in verify_results if r.get("blocked")]
@@ -2645,8 +3706,13 @@ def sprint_complete(args) -> int:
     if failed:
         lines = [f"[prusik-gate] success_criteria not met for sprint '{feature}':"]
         for r in failed:
-            lines.append(f"  - {r['id']}: exit={r['exit_code']} "
-                         f"(expected {r['expected_exit']}); output: {r['output_path']}")
+            if r.get("timed_out"):
+                lines.append(f"  - {r['id']}: TIMEOUT after {r['timeout_sec']}s (an "
+                             f"instrument limit, not a red run; raise `timeout_sec`, "
+                             f"1..7200); output: {r['output_path']}")
+            else:
+                lines.append(f"  - {r['id']}: FAIL exit={r['exit_code']} "
+                             f"(expected {r['expected_exit']}); output: {r['output_path']}")
         lines.append("Resolve the failing criteria, or remove them from "
                      f"briefs/{feature}.criteria.yaml if no longer applicable, "
                      "then retry /sprint-complete.")
@@ -2678,11 +3744,13 @@ def sprint_complete(args) -> int:
     measured = usage.measure(feature)
     if measured.measured:
         actual["tokens"] = measured.tokens
+        actual["cost_usd"] = round(measured.cost_usd, 6)
         actual["usage"] = measured.breakdown()
-        print(f"[prusik-gate] tokens measured: {measured.tokens:,}", file=sys.stderr)
+        for line in usage.spend_report(measured):
+            print(f"[prusik-gate] {line}", file=sys.stderr)
     else:
         actual["tokens_unmeasured"] = measured.reason
-        print(f"[prusik-gate] tokens UNMEASURED: {measured.reason}", file=sys.stderr)
+        print(f"[prusik-gate] tokens and cost UNMEASURED: {measured.reason}", file=sys.stderr)
 
     # v0.3.11: if the operator didn't pass --duration-min, fall back to
     # ledger-derived wall-clock (sprint_started timestamp to now). Digest
@@ -2703,9 +3771,13 @@ def sprint_complete(args) -> int:
     # not gateable (honest-limits); the flag names its evidence for a human.
     from prusik import consistency as _cons, map_check as _mc
     try:
-        _stale = _mc.stale_sections(root, _cons.sprint_changed_files(root))
-    except Exception:  # noqa: BLE001 — advisory must never block completion
-        _stale = []
+        _touched = _cons.sprint_changed_files(root)
+    except _cons.UnmeasuredChangeSet as e:
+        # Still advisory, but visible: an unmeasured change set is never an empty success.
+        print(f"[prusik-gate] map re-verify UNMEASURED: {e.reason}")
+        ledger.append("map_staleness_unmeasured", feature=feature, reason=e.reason)
+        _touched = set()
+    _stale = _mc.stale_sections(root, _touched)
     if _stale:
         print("[prusik-gate] map re-verify ADVISORY — these map sections "
               "name files this sprint touched but were NOT updated:")
@@ -2749,6 +3821,7 @@ def sprint_complete(args) -> int:
     from prusik import main_writer as _mw
     if _mw.release(root):
         ledger.append("writer_lease_released", reason=f"sprint-complete: {feature}")
+    _prune_base_refs(root)
     print(f"[prusik-gate] Sprint complete: {feature}")
     print(f"  predicted: {predicted}")
     print(f"  actual:    {actual}")
@@ -2809,19 +3882,49 @@ _FULL_SUITE_REMEDY = ("`prusik prove --kind tests -- <full test command>`, or a 
                       "full-suite `prusik gate capture --kind tests`")
 
 
-def _green_tests_count(r: dict, feature: str) -> int | None:
-    """The executed-test count when ledger record `r` is green tests proof for
-    `feature`'s full-suite check, else None. Two proof kinds, one rule: a proven
-    `prove_run`, or a capture prusik itself recorded (`reviewer_execution_verified`,
-    ok = exit 0 and tests > 0) for THIS feature (fb-6916f692908a)."""
-    if r.get("kind") != "tests":
-        return None
-    if r.get("event") == "prove_run" and r.get("proven"):
+def _proven_prove_run_count(r: dict) -> int | None:
+    """The executed-test count when ledger record `r` is a proven tests `prove_run`, else
+    None. A prove_run records no tree hash, so the full-suite check credits it inside the
+    current phase's window."""
+    if r.get("event") == "prove_run" and r.get("kind") == "tests" and r.get("proven"):
         return int(r.get("executed", 0) or 0)
-    if (r.get("event") == "reviewer_execution_verified" and r.get("ok") is True
-            and r.get("feature") == feature):
-        return int(r.get("nonempty", 0) or 0)
     return None
+
+
+def _current_tree_capture_counts(root: Path, feature: str) -> list[int]:
+    """The test counts of `feature`'s green tests captures taken at the tree being judged now
+    (fb-1f42f449f29d). Capture proof is a statement about a tree, so it is read from the
+    evidence entries, wherever in the sprint they were captured, and an entry counts only when
+    its `worktree_hash` is the current hash for its phase's reviewer inputs (the hash
+    `_evidence_unsatisfied` calls current). Each entry is judged on its own; an unreadable
+    or invalid file is skipped."""
+    from prusik import schema
+    reports_dir = root / "reports" / feature
+    if not reports_dir.is_dir():
+        return []
+    hashes: dict[tuple[str, ...], str] = {}
+    counts: list[int] = []
+    for path in sorted(reports_dir.glob("*.evidence.json")):
+        try:
+            ok, _ = schema.validate_evidence_file(path)
+            entries = schema.load_evidence(path) if ok else []
+        except (OSError, ValueError):
+            continue
+        extra = _REVIEWER_INPUTS.get(_PHASE_ROLE.get(_evidence_phase(path.name), ""), ())
+        for e in entries:
+            np = e.get("nonempty_primitive") if isinstance(e, dict) else None
+            if not isinstance(np, dict):
+                continue
+            value = np.get("value")
+            if not (e.get("captured_by") == schema.EVIDENCE_CAPTURED_BY
+                    and np.get("kind") == "tests" and e.get("exit_code") == 0
+                    and isinstance(value, int) and value > 0):
+                continue
+            if extra not in hashes:
+                hashes[extra] = _worktree_substantive_hash(root, extra)
+            if e.get("worktree_hash") == hashes[extra]:
+                counts.append(value)
+    return counts
 
 
 def _full_suite_gate(current: str, target_phase: str, feature: str) -> int | None:
@@ -2829,8 +3932,9 @@ def _full_suite_gate(current: str, target_phase: str, feature: str) -> int | Non
     v1+v2, and reviewing→integrating, fb-90cfcfa8b918). Returns 2 to BLOCK (only when
     `require_full_suite_at_build` is set in sprint-config, or shared test-infra was
     touched), else None to proceed (printing an advisory if the full suite wasn't
-    proven). Proof is a proven `prove_run` OR a green `prusik gate capture` of this
-    feature (`reviewer_execution_verified`, fb-6916f692908a) recorded this phase. The
+    proven). Proof is a proven `prove_run` recorded this phase, OR a green `prusik gate
+    capture` of this feature (fb-6916f692908a) whose evidence entry is at the tree being
+    judged now, in whichever phase it was taken (fb-1f42f449f29d). The
     learned test-count baseline distinguishes a real full-suite proof from a subset
     of just-the-new-tests."""
     try:
@@ -2846,8 +3950,18 @@ def _full_suite_gate(current: str, target_phase: str, feature: str) -> int | Non
         # set green is exactly the false confidence that hides cross-tier breakage —
         # so the full-suite requirement is MANDATORY here regardless of the advisory
         # config flag. This shifts fb-90cfcfa8b918 left to the authoring phase.
-        from prusik import shared_infra
-        shared = shared_infra.touched_shared_test_infra(root, config)
+        from prusik import consistency as _cons, shared_infra
+        try:
+            shared = shared_infra.touched_shared_test_infra(root, config)
+        except _cons.UnmeasuredChangeSet as e:
+            # Unmeasured is not "no shared test-infra touched" (fb-109c7034f558).
+            print(f"[prusik-gate] Cannot leave {current}: the builder change set is "
+                  f"unmeasured, so whether shared test-infra was touched is unknown: "
+                  f"{e.reason}", file=sys.stderr)
+            ledger.append("advance_blocked", from_phase=current, to_phase=target_phase,
+                          feature=feature, gate_class=gate_class.FULL_SUITE_NOT_PROVEN,
+                          reason=f"change set unmeasured: {e.reason}")
+            return 2
         if shared:
             require_full = True
         records = ledger.read_all()
@@ -2855,7 +3969,8 @@ def _full_suite_gate(current: str, target_phase: str, feature: str) -> int | Non
                        if r.get("event") == "phase_advance"
                        and r.get("to_phase") == current), default="")
         green = [n for r in records if r.get("ts", "") >= entered
-                 and (n := _green_tests_count(r, feature)) is not None]
+                 and (n := _proven_prove_run_count(r)) is not None]
+        green += _current_tree_capture_counts(root, feature)
         best = max(green) if green else None
         baseline = suite_baseline.load(root)
         if best is None:
@@ -2924,6 +4039,12 @@ def advance(args) -> int:
     if not config:
         print("No sprint-config.yaml found. Run 'prusik init' first.", file=sys.stderr)
         return 1
+    from prusik import pricing
+    _legacy = pricing.legacy_budget_keys(config)
+    if _legacy:                  # a leftover token cap is refused, never read as a cap
+        for _m in _legacy:
+            print(f"[prusik-gate] {_m}", file=sys.stderr)
+        return 2
     target_spec = phases.get_phase_spec(config, target_phase)
     if not target_spec:
         valid = [p["name"] for p in config.get("phases", [])]
@@ -3006,6 +4127,29 @@ def advance(args) -> int:
                               feature=feature,
                               gate_class=gate_class.UNMET_EXIT_ARTIFACTS,
                               missing=missing)
+                return 2
+
+        if current in ("building", "solo_execute", "reviewing"):
+            removed = consistency.remove_derived_worktree_caches(ledger.project_root())
+            if removed:
+                print("[prusik-gate] removed tool caches from worktrees: "
+                      + ", ".join(removed))
+                ledger.append("worktree_caches_removed", feature=feature,
+                              phase=current, paths=removed)
+
+        # fb-dc6e3239ce99: a builder change that moves the version pin is refused where the
+        # builder hands off, never discovered at integration, where the merged pin locks every
+        # tool call out of the session.
+        if current in ("building", "solo_execute", "reviewing") and not rewinding:
+            from prusik import pin
+            moves = pin.sprint_moves(ledger.project_root(), feature)
+            if moves:
+                msg = pin.moves_message(moves)
+                print(f"[prusik-gate] BLOCKED advancing '{current}' → '{target_phase}': {msg}",
+                      file=sys.stderr)
+                ledger.append("advance_blocked", from_phase=current, to_phase=target_phase,
+                              feature=feature, gate_class=gate_class.PIN_MOVED,
+                              reason=f"pin moved: {', '.join(m['where'] for m in moves)}")
                 return 2
 
         inconsistencies = consistency.run_for_phase(current, ledger.project_root(), feature)
@@ -3105,6 +4249,14 @@ def advance(args) -> int:
                           reason="push_or_park require: unpushed sprint work")
             return 2
 
+    # Observed writes (fb-c1d2d8dcabac): leaving a phase — forward or rewind — is refused
+    # while a path changed since the phase began is outside its writable set. Checked
+    # BEFORE the transition, so a refused advance moves nothing.
+    if current:
+        ow_rc = _observed_advance_block(config, current, target_phase, feature)
+        if ow_rc is not None:
+            return ow_rc
+
     # v0.11.0 #2: preserve the lane across phase transitions (set_sprint_state
     # overwrites the whole dict; the trivial lane must survive every advance).
     new_state = {"phase": target_phase, "feature": feature}
@@ -3119,23 +4271,71 @@ def advance(args) -> int:
         ledger.append("phase_advance", from_phase=current, to_phase=target_phase,
                       feature=feature)
         print(f"[prusik-gate] Advanced: {current} → {target_phase}")
+    # AFTER the entry event, whose ts stamps the baseline (never between set_sprint_state
+    # and the append: that would stamp it with the previous entry).
+    _take_phase_baseline(feature, target_phase)
     if current:
         print(_phase_usage_line(feature, current,
                                 phases.get_phase_spec(config, current) or {}))
+    size_line = (_plan_boundary_line(feature)
+                 if current == "planning" and not rewinding else None)
+    if size_line is None:
+        size_line = _session_size_line(feature, target_phase)
+    if size_line is not None:
+        print(size_line)
     return 0
 
 
 def _phase_usage_line(feature: str, phase: str, phase_spec: dict) -> str:
-    """One advisory line: the measured usage of the phase just left (every visit), against
-    its budget when one is set (fb-a1b7db140a5e). Never blocks the advance."""
+    """One advisory line: the measured cost (API list price) and raw tokens of the phase just
+    left (every visit), against its `budget_usd` when one is set (fb-1d6f8de5b8d3). Never
+    blocks the advance."""
     from prusik import effort, usage
     u = usage.measure(feature, phase=phase)        # total: never raises
     if not u.measured:
-        return f"[prusik-gate] {phase} token usage UNMEASURED: {u.reason}"
-    budget = phase_spec.get("budget_tokens")
-    tail = (f" / budget {effort.fmt_tokens(budget)}"
-            + (" — EXCEEDED" if u.tokens > budget else "")) if budget else ""
-    return f"[prusik-gate] {phase} used {effort.fmt_tokens(u.tokens)} tokens{tail}"
+        return f"[prusik-gate] {phase} cost UNMEASURED: {u.reason}"
+    budget = phase_spec.get("budget_usd")
+    tail = (f"budget {effort.fmt_usd(budget)}"
+            + (" — EXCEEDED" if u.cost_usd > budget else "")) if budget else ""
+    lines = usage.spend_report(u)
+    lines[0] = f"{phase} {lines[0]}" + (f"; {tail}" if tail else "")
+    return "\n".join(f"[prusik-gate] {x}" for x in lines)
+
+
+def _plan_boundary_line(feature: str) -> str | None:
+    """Advisory printed on leaving planning when the session has grown past
+    `usage.PLAN_BOUNDARY_GROWTH` (fb-9dac611d867c): plan.md carries what the rest of the sprint
+    needs, so this is the cheapest point to compact. Recorded as `plan_boundary_advised`.
+    None when the session is unmeasured or small. Never blocks."""
+    from prusik import effort, usage
+    c = usage.session_context()                    # total: never raises
+    if not (c.applies and c.measured) or c.growth <= usage.PLAN_BOUNDARY_GROWTH:
+        return None
+    ledger.append("plan_boundary_advised", feature=feature, context=c.current, growth=c.growth)
+    return (f"[prusik-gate] plan.md is approved and carries what the rest of the sprint needs; "
+            f"this session is {effort.fmt_tokens(c.current)} tokens, "
+            f"{effort.fmt_tokens(c.growth)} above its first turn, re-read on every later turn. "
+            f"/compact now, or resume in a fresh session from design/{feature}/plan.md.")
+
+
+def _session_size_line(feature: str, phase: str) -> str | None:
+    """One advisory line when the current host session has grown past
+    `usage.SESSION_GROWTH_WARN` (fb-164e3509dce5), recorded as a `session_size_warned` event;
+    an UNMEASURED line when a session exists but could not be read. None otherwise. Never
+    blocks."""
+    from prusik import effort, usage
+    c = usage.session_context()                    # total: never raises
+    if not c.applies:
+        return None
+    if not c.measured:
+        return f"[prusik-gate] session context UNMEASURED: {c.reason}"
+    if c.growth <= usage.SESSION_GROWTH_WARN:
+        return None
+    ledger.append("session_size_warned", feature=feature, phase=phase,
+                  context=c.current, growth=c.growth)
+    return (f"[prusik-gate] ⚠ this session's context is {effort.fmt_tokens(c.current)} tokens, "
+            f"{effort.fmt_tokens(c.growth)} above its first turn, and every turn re-reads it. "
+            f"A fresh session resumes this sprint from briefs/{feature}.md and the ledger.")
 
 
 def mark_fallback(args) -> int:
@@ -3201,6 +4401,14 @@ _APPROVAL_SOURCE: dict[str, tuple[str, str | None, str]] = {
     "conventions.txt": ("conventions-enforcer", None, "PASS"),
 }
 
+
+# Critic role → the schema kind of the artifact it judges. The schema declares the
+# sections that critic does not judge (`schema.unjudged_sections`); a critic absent
+# here has its whole artifact hashed.
+_CRITIC_SCHEMA: dict[str, str] = {
+    src[0]: Path(src[1]).stem
+    for src in _APPROVAL_SOURCE.values() if src[1] is not None
+}
 
 # Derived build/cache dirs — regenerated by builds/installs, NOT the source a
 # reviewer judged. Pruned from the substantive hash so a build-triggering capture
@@ -3312,22 +4520,31 @@ def _judged_code_files(root: Path) -> list[tuple[str, bytes]]:
                     continue
     if collected:
         return collected
-    main_rels = _consistency.git_files_under(root)
-    if main_rels is None:                            # not a git project: walk it
-        main_rels = []
-        for dirpath, dirnames, filenames in _os.walk(root):
-            dirnames[:] = [d for d in dirnames
-                           if d not in _DERIVED_DIRS and d not in _MAIN_TREE_PRUNE]
-            for fn in filenames:
-                main_rels.append(str((Path(dirpath) / fn).relative_to(root)))
-    for rel in main_rels:
-        if rel.startswith(skip) or rel.startswith("worktrees/"):
+    for rel in main_tree_files(root):
+        if rel.startswith(skip):
             continue
         try:
             collected.append((rel, (root / rel).read_bytes()))
         except OSError:                              # deleted / a submodule gitlink
             continue
     return collected
+
+
+def main_tree_files(root: Path) -> list[str]:
+    """The project's own files in the shared tree, relative to `root`: git's tracked +
+    untracked-not-ignored files, else a walk that never enters VCS, virtualenv, derived or
+    `worktrees/` dirs. Nothing under `worktrees/`."""
+    import os as _os
+    from prusik import consistency as _consistency
+    rels = _consistency.git_files_under(root)
+    if rels is None:                                 # not a git project: walk it
+        rels = []
+        for dirpath, dirnames, filenames in _os.walk(root):
+            dirnames[:] = [d for d in dirnames
+                           if d not in _DERIVED_DIRS and d not in _MAIN_TREE_PRUNE]
+            for fn in filenames:
+                rels.append(str((Path(dirpath) / fn).relative_to(root)))
+    return [rel for rel in rels if not rel.startswith("worktrees/")]
 
 
 def _worktree_substantive_hash(root: Path, extra: tuple[str, ...] = (),
@@ -3399,7 +4616,7 @@ def _judged_hash(role: str, feature: str, artifact: str | None,
     src = root / artifact
     if not src.exists():
         return None
-    return schema.substantive_hash(src)
+    return schema.substantive_hash(src, _CRITIC_SCHEMA.get(role))
 
 
 def _latest_verdict(role: str, feature: str, key: str) -> dict | None:
@@ -3837,6 +5054,18 @@ def capture(args) -> int:
     cmd = list(args.command or [])
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
+    same_as = getattr(args, "same_as", None)
+    if same_as is not None:
+        # fb-4c17172a6c89: reuse keys on byte-exact command text, so a reviewer that retypes
+        # a recorded command (a trailing ` .`) re-runs the suite. `--same-as Q` makes Q's
+        # recorded entry the command's one source instead of the agent's retyping.
+        resolved, refusal = _same_as_command(root, args.feature, same_as, args.kind, cmd)
+        if refusal:
+            print(f"[prusik-gate] capture: {refusal}", file=sys.stderr)
+            return 2
+        print(f"[prusik-gate] capture: --same-as {same_as}: using its recorded command: "
+              f"{resolved}", file=sys.stderr)
+        cmd = [resolved]
     if args.kind == "policy" and (cmd or not getattr(args, "reset", False)):
         # kind=policy takes its command from sprint-config, so none need be given. A
         # bare `--reset` keeps its meaning for every kind: clear, record nothing.
@@ -3870,6 +5099,11 @@ def capture(args) -> int:
     if misuse:
         print(misuse, file=sys.stderr)
         return 2
+    junit = getattr(args, "junit", None)
+    if junit is not None and args.kind != "tests":
+        print(f"[prusik-gate] capture: --junit applies only to --kind tests "
+              f"(got --kind {args.kind})", file=sys.stderr)
+        return 2
     # Reconstruct the shell line WITHOUT dropping quoting. A bare `" ".join` mangled
     # any arg with internal spaces — `pytest -m "not browser_smoke"` → argv
     # ["pytest","-m","not browser_smoke"] → "pytest -m not browser_smoke" → pytest
@@ -3901,6 +5135,18 @@ def capture(args) -> int:
     role = _PHASE_ROLE.get(args.phase, "")
     extra = _REVIEWER_INPUTS.get(role, ())
     wt_hash, pre_digests = _judged_snapshot(root, extra)
+    exec_rel = _exec_rel(root, exec_dir)
+    asks_baseline = (getattr(args, "baseline_domain", None)
+                     or getattr(args, "baseline_source", None)
+                     or getattr(args, "baseline_known_failures", None) is not None)
+    if junit is None and not asks_baseline and not getattr(args, "reset", False):
+        reused = _reusable_capture(root, args.feature, args.phase, args.kind, cmd_str,
+                                   exec_rel, wt_hash)
+        if reused is not None:
+            if reused["reused_from"]["phase"] == args.phase:
+                return _record_repeat(args, reused)
+            return _record_capture(root, args, reused, wt_hash)
+    since = _ev_run_start() if junit is not None else 0
     try:
         proc = subprocess.run(["/bin/bash", "-c", cmd_str], cwd=str(exec_dir), env=cap_env,
                                capture_output=True, text=True,
@@ -3918,11 +5164,26 @@ def capture(args) -> int:
     sys.stdout.write(combined)
 
     kind = args.kind
+    jread = None
+    if junit is not None:
+        from prusik import evidence as _ev
+        jread = _ev.read_junit(junit, exec_dir, since)
+        if jread.error and exit_code == 0:
+            # Input validation of the --junit source: refuse BEFORE diagnose, so the
+            # glob / stale count / file name reach the operator verbatim instead of
+            # a generic nothing_counted remedy.
+            print(f"[prusik-gate] capture: --junit: {jread.error}", file=sys.stderr)
+            ledger.append("capture_junit_unread", feature=args.feature,
+                          phase=args.phase, junit=junit, stale=jread.stale,
+                          reason=jread.error)
+            return 1
     if kind == "policy":
         # A policy pipeline has an exit code and no count, and none is made up for it. The
         # advance gate reads a policy entry for its exit code alone, and never as the proof
         # that anything was counted.
         value = 0
+    elif jread is not None:
+        value = 0 if jread.error else jread.executed
     else:
         value = _parse_nonempty_primitive(kind, combined, cmd_str)
 
@@ -3952,10 +5213,6 @@ def capture(args) -> int:
         suite_baseline.update(root, value)
     out_sha = hashlib.sha256(combined.encode("utf-8")).hexdigest()[:16]
 
-    try:
-        exec_rel = str(exec_dir.resolve().relative_to(root.resolve())) or "."
-    except ValueError:
-        exec_rel = "."
     entry = {
         "phase": args.phase,
         "command": cmd_str,
@@ -3971,7 +5228,24 @@ def capture(args) -> int:
     # field bridge #3: record observed FAILED count for a tests capture, so the
     # advance gate can bound a declared known-failure baseline (a failing command
     # is tolerable only when observed ≤ what's git-stash-proven pre-existing).
-    if kind == "tests":
+    if kind == "tests" and jread is not None:
+        # Counts come from the reports the run wrote, not its stdout. A red run whose
+        # reports are absent/unreadable is still recorded (exit != 0 is never proven).
+        entry["observed_failures"] = 0 if jread.error else jread.failed
+        if jread.failed_tests and not jread.error:
+            entry["failing_tests"] = list(jread.failed_tests)
+        if jread.skipped_tests and not jread.error:
+            entry["skipped_tests"] = list(jread.skipped_tests)
+        entry["junit_files"] = [] if jread.error else list(jread.files)
+        if jread.error:
+            entry["junit_error"] = jread.error
+        from prusik import evidence as _evidence
+        skips = _parse_pytest_skips(combined)
+        if skips:
+            entry["skips"] = skips
+        if _evidence.coverage_gate_only_exit(combined, exit_code):
+            entry["coverage_gate_only"] = True
+    elif kind == "tests":
         from prusik import evidence as _evidence
         entry["observed_failures"] = _evidence.failed_count(combined)
         # fb-80d0a26be528: record the NAMED failing tests so the advance gate can
@@ -4015,11 +5289,19 @@ def capture(args) -> int:
     # side; here we just capture the data the heuristic needs. Format
     # recognized: `SKIPPED [N] <path>:<line>: <reason>` and the variant
     # `<test_id> SKIPPED (<reason>)` from pytest -v output.
-    if kind == "tests":
+    if kind == "tests" and jread is None:
         skips = _parse_pytest_skips(combined)
         if skips:
             entry["skips"] = skips
 
+    return _record_capture(root, args, entry, wt_hash)
+
+
+def _record_capture(root: Path, args, entry: dict, wt_hash: str) -> int:
+    """Write `entry` into the phase's evidence file (keeping the prior entries at `wt_hash`),
+    append `reviewer_execution_verified`, and surface flagged skips. One record path for a
+    fresh run and a reuse. Returns the entry's exit code."""
+    from prusik import schema
     reports_dir = root / "reports" / args.feature
     reports_dir.mkdir(parents=True, exist_ok=True)
     ev_path = schema.evidence_path_for(reports_dir, args.phase)
@@ -4049,12 +5331,22 @@ def capture(args) -> int:
     import os as _os
     _os.replace(tmp, ev_path)
 
+    exit_code = entry["exit_code"]
+    kind = entry["nonempty_primitive"]["kind"]
+    value = entry["nonempty_primitive"]["value"]
     ok = exit_code == 0 and (value > 0 or kind == "policy")
+    reused = (entry.get("reused_from") or {}).get("phase")
     ledger.append("reviewer_execution_verified", feature=args.feature,
                    phase=args.phase, exit_code=exit_code,
-                   nonempty=value, kind=kind, ok=ok)
-    print(f"\n[prusik-gate] evidence recorded: {args.phase} "
-          f"exit={exit_code} {kind}={value} → {ev_path.name}")
+                   nonempty=value, kind=kind, ok=ok,
+                   **({"reused_from": reused} if reused else {}))
+    if reused:
+        print(f"[prusik-gate] evidence reused: the {reused} capture of this command "
+              f"(exit={exit_code} {kind}={value}) at tree {entry['worktree_hash']} was "
+              f"recorded for {args.phase}; the command was not re-run → {ev_path.name}")
+    else:
+        print(f"\n[prusik-gate] evidence recorded: {args.phase} "
+              f"exit={exit_code} {kind}={value} → {ev_path.name}")
 
     # v0.18.0: surface flagged skips at capture time so the reviewer sees
     # them in their session (alongside the regression.txt output) — not
@@ -4075,6 +5367,116 @@ def capture(args) -> int:
                               phase=args.phase, test_id=sk["test_id"],
                               reason=sk["reason"], cites=sk["cites"])
     return exit_code
+
+def _record_repeat(args, entry: dict) -> int:
+    """A capture whose green entry is already in the phase's own evidence file at this tree
+    (fb-6cbab0f48517): the file is left as it is, the run is not repeated, and the ledger
+    records the confirmation. Returns 0."""
+    np = entry["nonempty_primitive"]
+    ledger.append("reviewer_execution_verified", feature=args.feature, phase=args.phase,
+                   exit_code=0, nonempty=np["value"], kind=np["kind"], ok=True,
+                   reused_from=args.phase)
+    print(f"[prusik-gate] evidence already recorded: {args.phase} holds a green capture of "
+          f"this command (exit=0 {np['kind']}={np['value']}) at tree {entry['worktree_hash']}; "
+          f"the command was not re-run (--reset forces a fresh run)")
+    return 0
+
+
+def _exec_rel(root: Path, exec_dir: Path) -> str:
+    """`exec_dir` relative to the project root, as evidence entries record it."""
+    try:
+        return str(exec_dir.resolve().relative_to(root.resolve())) or "."
+    except ValueError:
+        return "."
+
+
+def _reusable_green(e: object, kind: str) -> bool:
+    """A prusik-captured green `kind` entry that counted real work and read neither JUnit
+    files nor a declared baseline: the only kind of entry capture reuses, or names as a
+    command source."""
+    from prusik import schema
+    if not isinstance(e, dict):
+        return False
+    np = e.get("nonempty_primitive")
+    if not isinstance(np, dict):
+        return False
+    value = np.get("value")
+    return (e.get("captured_by") == schema.EVIDENCE_CAPTURED_BY and np.get("kind") == kind
+            and e.get("exit_code") == 0
+            and (kind == "policy" or (isinstance(value, int) and value > 0))
+            and "junit_files" not in e and "baseline" not in e)
+
+
+def _same_as_command(root: Path, feature: str, source: str, kind: str,
+                     typed: list[str]) -> tuple[str | None, str | None]:
+    """(command, None) when phase `source` recorded exactly one distinct green `kind`
+    command in this exec dir, else (None, refusal) (fb-4c17172a6c89). The command is taken
+    verbatim from that entry, so capture's ordinary reuse then matches it byte-exact; it is
+    never borrowed from another exec dir, and never normalised."""
+    from prusik import schema
+    if typed:
+        return None, (f"--same-as {source} takes the command from {source}'s evidence; give "
+                      f"no command after `--`, or drop --same-as and type the command.")
+    if kind == "policy":
+        return None, ("--kind policy already reads project_policy.command from "
+                      "sprint-config; drop --same-as.")
+    exec_rel = _exec_rel(root, _resolve_exec_dir(root))
+    path = schema.evidence_path_for(root / "reports" / feature, source)
+    try:
+        ok, _ = schema.validate_evidence_file(path) if path.is_file() else (False, None)
+        entries = schema.load_evidence(path) if ok else []
+    except (OSError, ValueError):
+        entries = []
+    greens = [e for e in entries if _reusable_green(e, kind)]
+    here = list(dict.fromkeys(e.get("command") for e in greens
+                              if e.get("exec_dir") == exec_rel and e.get("command")))
+    if len(here) == 1:
+        return here[0], None
+    if here:
+        listed = "\n".join(f"  -- {c}" for c in here)
+        return None, (f"--same-as {source}: {source} recorded {len(here)} distinct green "
+                      f"--kind {kind} commands in {exec_rel}; drop --same-as and pass the "
+                      f"one you mean, byte-exact, after `--`:\n{listed}")
+    held = sorted({f"--kind {e['nonempty_primitive'].get('kind')} in "
+                   f"{e.get('exec_dir')}" for e in entries
+                   if isinstance(e, dict) and isinstance(e.get("nonempty_primitive"), dict)
+                   and e.get("exit_code") == 0})
+    holds = ("green " + ", ".join(held)) if held else "no green entry"
+    return None, (f"--same-as {source}: {source} has no green --kind {kind} capture in "
+                  f"{exec_rel} (it holds {holds}); nothing run. Type the command after "
+                  f"`--` instead.")
+
+
+def _reusable_capture(root: Path, feature: str, phase: str, kind: str, command: str,
+                      exec_rel: str, wt_hash: str) -> dict | None:
+    """A green capture another phase of `feature` already recorded for this exact run, or
+    None (fb-d39ef32820e4). Evidence is identified by command, kind, exec dir and the judged
+    tree hash (computed with the REQUESTED phase's reviewer inputs), not by the phase it was
+    filed under, so re-running it under a second phase measures nothing new. The phase's own
+    file is searched first: a green entry there is the same run already recorded, and the
+    returned entry's `reused_from` names the phase itself (fb-6cbab0f48517); `--reset` is
+    the forced re-run. A red, junit-read or baseline-declaring entry is never reused; an
+    unreadable file is skipped."""
+    from prusik import schema
+    reports_dir = root / "reports" / feature
+    if not reports_dir.is_dir():
+        return None
+    own = schema.evidence_path_for(reports_dir, phase).name
+    paths = sorted(reports_dir.glob("*.evidence.json"), key=lambda q: (q.name != own, q.name))
+    for path in paths:
+        try:
+            ok, _ = schema.validate_evidence_file(path)
+            entries = schema.load_evidence(path) if ok else []
+        except (OSError, ValueError):
+            continue
+        for e in entries:
+            if (_reusable_green(e, kind) and e.get("command") == command
+                    and e.get("exec_dir") == exec_rel and e.get("worktree_hash") == wt_hash):
+                if path.name == own:
+                    return {**e, "reused_from": {"phase": phase}}
+                source = (e.get("reused_from") or {}).get("phase") or _evidence_phase(path.name)
+                return {**e, "phase": phase, "reused_from": {"phase": source}}
+    return None
 
 
 # ---- v0.18.0 F §3.5 companion #2 — pytest skip parsing + ground-truth flag ----
@@ -4322,7 +5724,7 @@ def _evidence_unsatisfied(rel_path: str, feature: str | None,
     dominant-cost cure, so a carried paired verdict satisfies."""
     from prusik import schema
     name = Path(rel_path).name
-    phase = name.split(".evidence.json")[0]
+    phase = _evidence_phase(name)
     abs_path = root / rel_path
     paired_txt = abs_path.parent / f"{phase}.txt"
 
@@ -4888,22 +6290,30 @@ def _verdict_line_ok(text: str, token: str) -> bool:
     return False
 
 
+def _exit_list(phase_spec: dict) -> list[dict]:
+    """The exit artifacts the active sprint's lane must produce for `phase_spec`."""
+    lane = (phases.current_sprint_state() or {}).get("lane")
+    if lane == "trivial" and phase_spec.get("trivial_exit_artifacts"):
+        return phase_spec["trivial_exit_artifacts"]
+    return phase_spec.get("exit_artifacts", [])
+
+
 def _unsatisfied_exit_artifacts(phase_spec: dict, feature: str | None) -> list[str]:
+    return [f"{p} ({r})" for p, r in _unsatisfied_exit_items(phase_spec, feature)]
+
+
+def _unsatisfied_exit_items(phase_spec: dict, feature: str | None) -> list[tuple[str, str]]:
+    """Each unsatisfied exit artifact as (path, reason); the message is `path (reason)`."""
     from prusik import schema
     root = ledger.project_root()
-    missing: list[str] = []
+    items: list[tuple[str, str]] = []
     # v0.11.0 #2: lane-aware exit artifacts. A phase may declare a
     # `trivial_exit_artifacts` set used only when the active sprint is in
     # the trivial lane (scoping uses this to require a lightweight
     # trivial.md instead of full scope.md + scope-critic APPROVED). The
     # reviewing phase declares no trivial variant, so its correctness floor
     # (regression + conventions PASS) applies to trivial sprints unchanged.
-    lane = (phases.current_sprint_state() or {}).get("lane")
-    if lane == "trivial" and phase_spec.get("trivial_exit_artifacts"):
-        exit_list = phase_spec["trivial_exit_artifacts"]
-    else:
-        exit_list = phase_spec.get("exit_artifacts", [])
-    for artifact in exit_list:
+    for artifact in _exit_list(phase_spec):
         path = phases.resolve_path(artifact["path"], feature=feature)
         abs_path = root / path
         validator = artifact.get("validator")
@@ -4913,31 +6323,31 @@ def _unsatisfied_exit_artifacts(phase_spec: dict, feature: str | None) -> list[s
         if validator == "execution_evidence":
             reason = _evidence_unsatisfied(path, feature, root)
             if reason:
-                missing.append(f"{path} (execution-evidence: {reason})")
+                items.append((path, f"execution-evidence: {reason}"))
             continue
         if not abs_path.exists():
             if _try_carry_forward(path, feature, root):
                 continue
-            missing.append(f"{path} (does not exist)")
+            items.append((path, "does not exist"))
             continue
         if validator == "brief_schema":
             ok, errs = schema.validate_brief(abs_path)
             if not ok:
-                missing.append(f"{path} (schema: {'; '.join(errs)})")
+                items.append((path, f"schema: {'; '.join(errs)}"))
                 continue
         elif validator == "scope_schema":
             ok, errs = schema.validate_scope(abs_path, root)
             if not ok:
-                missing.append(f"{path} (schema: {'; '.join(errs)})")
+                items.append((path, f"schema: {'; '.join(errs)}"))
                 continue
         elif validator == "triage_decision":
             ok, errs = schema.validate_triage_decision(abs_path)
             if not ok:
-                missing.append(f"{path} (schema: {'; '.join(errs)})")
+                items.append((path, f"schema: {'; '.join(errs)}"))
                 continue
         for sec in artifact.get("required_sections", []):
             if sec not in abs_path.read_text():
-                missing.append(f"{path} (missing section: {sec})")
+                items.append((path, f"missing section: {sec}"))
         mc = artifact.get("must_contain")
         text = abs_path.read_text() if mc else ""
         # A carried-forward marker is a claim about a hash: honoured only while what it
@@ -4945,17 +6355,17 @@ def _unsatisfied_exit_artifacts(phase_spec: dict, feature: str | None) -> list[s
         stale_carry = (mc and _is_carry_marker(text) and feature is not None
                        and _approval_carried_forward(path, feature, root) is None)
         if stale_carry:
-            missing.append(f"{path} (verdict line must be {mc!r} — its carried-forward "
-                           f"marker is stale: what it judged has changed)")
+            items.append((path, f"verdict line must be {mc!r} — its carried-forward "
+                               f"marker is stale: what it judged has changed"))
         elif mc and not _verdict_line_ok(text, mc):
             marker, newer = (_carryable_verdict(path, feature, root) if feature
                              else (None, None))
             if marker and feature:
                 _write_carry_marker(path, marker, feature, root)
                 continue
-            missing.append(f"{path} (verdict line must be {mc!r}"
-                           f"{f' — {newer}' if newer else ''})")
-    return missing
+            items.append((path, f"verdict line must be {mc!r}"
+                               f"{f' — {newer}' if newer else ''}"))
+    return items
 
 
 # ============================================================

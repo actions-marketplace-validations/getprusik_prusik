@@ -35,6 +35,8 @@ import pytest
 # /var/tmp is chosen deliberately: it is OUTSIDE both /tmp rules and has no
 # .claude/.sprint ancestor, so project_root() falls back to cwd as tests expect.
 os.environ.pop("CLAUDE_PROJECT_DIR", None)
+# The suite must never read the transcript of the session running it (CI has none).
+os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
 try:
     _HERMETIC = tempfile.mkdtemp(prefix="prusik-pytest-", dir="/var/tmp")
 except OSError:  # /var/tmp unavailable — fall back to a repo-local dir
@@ -64,6 +66,18 @@ _CWD_BASE = os.path.realpath(
 if Path(_CWD_BASE).is_relative_to(_REPO):
     raise pytest.UsageError(f"hermetic cwd base {_CWD_BASE} is inside the repo {_REPO}")
 atexit.register(lambda: shutil.rmtree(_CWD_BASE, ignore_errors=True))
+
+
+# --- Subprocesses import this checkout (fb-b5ac5594db55) ------------------
+# `pythonpath = ["."]` only fixes this process. A `sys.executable` child imports prusik from the
+# venv's editable install, which is the main checkout, so a worktree suite's hook probes judged
+# main's code. The one place the suite sets PYTHONPATH: this repo root first, prior entries after.
+def _pythonpath_with_root(root, existing):
+    rest = [p for p in (existing or "").split(os.pathsep) if p and p != str(root)]
+    return os.pathsep.join([str(root), *rest])
+
+
+os.environ["PYTHONPATH"] = _pythonpath_with_root(_REPO, os.environ.get("PYTHONPATH"))
 
 
 def pytest_configure(config):
@@ -180,7 +194,7 @@ def _env_integrity_gate():
 _env_integrity_gate()
 
 # Env vars the kit/test harness mutates and that must not leak between tests.
-_TRACKED_ENV = ("CLAUDE_PROJECT_DIR", "PRUSIK_BRIDGE_PATH")
+_TRACKED_ENV = ("CLAUDE_PROJECT_DIR", "PRUSIK_BRIDGE_PATH", "CLAUDE_CODE_SESSION_ID")
 
 
 @pytest.fixture(autouse=True)
@@ -205,3 +219,32 @@ def _restore_global_state(tmp_path_factory):
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+
+
+# --- every bash on this host is an oracle --------------------------------------------------------
+def _distinct_bashes() -> list[tuple[str, int]]:
+    """(path, major version) for each distinct bash binary found: /bin/bash, the first on PATH,
+    and Homebrew's. A Mac ships 3.2 and Linux CI runs 5, and they parse some shapes differently,
+    so a test that asks real bash runs once against each one present."""
+    found: dict[str, tuple[str, int]] = {}
+    for cand in ("/bin/bash", shutil.which("bash"), "/opt/homebrew/bin/bash", "/usr/local/bin/bash"):
+        if not cand or not os.access(cand, os.X_OK):
+            continue
+        real = os.path.realpath(cand)
+        if real in found:
+            continue
+        out = subprocess.run([cand, "-c", "echo ${BASH_VERSINFO[0]}"], capture_output=True,
+                             text=True, check=False).stdout.strip()
+        if out.isdigit():
+            found[real] = (cand, int(out))
+    return sorted(found.values(), key=lambda b: b[1])
+
+
+BASHES = _distinct_bashes()
+
+
+def pytest_generate_tests(metafunc):
+    """A test (or a fixture it uses) that asks for `bash` gets one run per bash on this host,
+    as a (path, major) pair, with the major in the test id."""
+    if "bash" in metafunc.fixturenames:
+        metafunc.parametrize("bash", BASHES, ids=[f"bash{major}" for _, major in BASHES])

@@ -1,0 +1,31 @@
+{
+  "id": "fb-944e75f3e6e6",
+  "created_at": "2026-11-20T05:21:28.544956+00:00",
+  "kind": "friction",
+  "severity": null,
+  "title": "brief-critic passes a 'Release content: __version__ X' criterion that the solo_execute\u2192reviewing gate then refuses",
+  "detail": "wrapped-command-naming's brief (critique PASS) required __version__ 0.260.1 and the README Action pin; advance to reviewing BLOCKED with 'sprint changes the version pin; the release owns the version bump'. scripts/release.sh bumps both. Prior trivial.md files (worktree-branch-guard) also list __version__ as sprint content, so the convention and the gate disagree. The brief-critic (or brief_lint) should flag a version/pin bump in a brief as release-owned, so it's caught at scoping, not at the reviewing gate.",
+  "feature": "wrapped-command-naming",
+  "content_hash": "944e75f3e6e6",
+  "repro": "",
+  "duplicate_of": null,
+  "thread": [],
+  "resolution": {
+    "type": "fix",
+    "verify": ".venv/bin/python -m pytest tests/test_brief_release_owned.py -q -p no:cacheprovider",
+    "fixed_in": "0.261.0",
+    "reason": "",
+    "verify_kind": "tests"
+  },
+  "verify_history": [
+    {
+      "at": "2026-11-20T07:23:33.661849+00:00",
+      "exit": 0,
+      "executed_count": 7,
+      "verdict": true,
+      "why": "7 test(s) executed, exit 0",
+      "worktree_hash": "52eb557-dirty"
+    }
+  ],
+  "status": "verified-closed"
+}
